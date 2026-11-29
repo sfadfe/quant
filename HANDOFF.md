@@ -50,7 +50,7 @@
 - LongBench 데이터: `data/longbench_v1/`.
 
 ## 주의
-- git: main == origin/main, 마지막 커밋 09-03. 11월 작업 전부(`adaptive_weight/` 새 스크립트 49개, `CLAUDE.md`, `dictionary.md`, `progress.md`, `results/`, `.autopilot/`)가 untracked로 이 기계에만 있다. 지울 때는 trash를 쓴다.
+- git: origin/main 마지막 커밋 09-03. 11월 작업(`adaptive_weight/` 새 스크립트 49개, `CLAUDE.md`, `dictionary.md`, `progress.md`, 이 HANDOFF.md)은 2026-11-29에 main에 로컬 커밋했고 push하지 않았다. push 전까지 이 기계에만 있다. 안 올린 커밋은 `git log --oneline @{u}..HEAD`로 본다. `results/`, `.autopilot/`는 큰 실행 출력이라 일부러 untracked로 두었고 이 기계에만 있다. 지울 때는 trash를 쓴다.
 - VRAM 판정은 alloc 기준이다(결정 5). reserved는 지금 PyTorch 구현의 참고값이다.
 - 메모리와 decode 속도 결론을 모의 KV4 값에서 내지 않는다.
 - 변수 추적 점수는 이름을 많이 적는 구성에 유리하다. lp_sum·점수·f1을 같이 적는다(progress.md:28, 43).
