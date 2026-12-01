@@ -63,8 +63,9 @@ import torch
 
 ROOT = Path(__file__).resolve().parent
 REPO = ROOT.parent
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
+for _d in (ROOT, ROOT / "calibration"):
+    if str(_d) not in sys.path:
+        sys.path.insert(0, str(_d))
 
 QUANT = REPO / "quantized"
 BF16_DIR = QUANT / "Qwen3-8B-BF16"
@@ -72,16 +73,16 @@ CKPT_843 = QUANT / "Qwen3-8B-MatGPTQ-843"
 PARQUET_DIR = Path("/home/r97002way/llm-data/raw/fineweb-edu/sample/10BT")
 DEFAULT_CALIB = ROOT / "results" / "kvq_calib_843_w8.pt"
 CALIB_VERSION = 1
-# lower-tail quantile levels stored per key channel (upper tail = 1 - q); pct = 200*q
+# Lower-tail quantile levels stored per key channel (upper tail = 1 - q); pct = 200*q // Key 채널별 하위 꼬리 분위수 레벨 (상위 꼬리 = 1 - q); pct = 200*q
 Q_LEVELS = (0.0, 0.00025, 0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05)
-CHUNK = 4096  # tokens per quantization chunk (float32 temporaries ~ CHUNK * dims * 4 B each)
+CHUNK = 4096  # Tokens per quantization chunk (float32 temporaries ~ CHUNK * dims * 4 B each) // 양자화 청크당 토큰 수 (float32 임시 텐서 ~ CHUNK * dims * 4 B)
 SPEC_RE = re.compile(r"^(u|nuq)(\d+)-o(\d+(?:\.\d+)?)(p?)$")
 
 
-# ---------------------------------------------------------------- spec
+# Spec // 사양
 
 
-def parse_spec(spec: str) -> tuple[str, int, float]:
+def ParseSpec(spec: str) -> tuple[str, int, float]:
     m = SPEC_RE.match(spec)
     if not m:
         raise ValueError(f"bad KV quant spec {spec!r}: expected <u|nuq><bits>-o<pct>, e.g. nuq4-o1")
@@ -95,17 +96,17 @@ def parse_spec(spec: str) -> tuple[str, int, float]:
     return scheme, bits, pct
 
 
-def spec_per_prompt(spec: str) -> bool:
+def SpecPerPrompt(spec: str) -> bool:
     """True for `...-o<pct>p`: per-prompt key outlier budget (see module doc)."""
-    parse_spec(spec)
+    ParseSpec(spec)
     return bool(SPEC_RE.match(spec).group(4))
 
 
-def bytes_per_token(spec: str, n_layers: int = 36, dims: int = 1024) -> float:
+def BytesPerToken(spec: str, n_layers: int = 36, dims: int = 1024) -> float:
     """Estimated stored bytes per token (K + V, all layers): dense bits/elem, outliers as fp16 value +
     16-bit in-vector index, one int32 CSR row pointer per token per K and V, fp16 min/max per value
     vector. Per-channel key center/scale and the nuq tables are per layer (not per token): omitted."""
-    _, bits, pct = parse_spec(spec)
+    _, bits, pct = ParseSpec(spec)
     dense = 2 * dims * bits / 8
     out = 2 * dims * pct / 100 * (2 + 2) if pct > 0 else 0.0
     ptr = 2 * 4 if pct > 0 else 0
@@ -113,11 +114,11 @@ def bytes_per_token(spec: str, n_layers: int = 36, dims: int = 1024) -> float:
     return n_layers * (dense + out + ptr + vminmax)
 
 
-def fp16_bytes_per_token(n_layers: int = 36, dims: int = 1024) -> int:
+def Fp16BytesPerToken(n_layers: int = 36, dims: int = 1024) -> int:
     return n_layers * 2 * dims * 2
 
 
-# ---------------------------------------------------------------- RoPE helpers
+# RoPE helpers // RoPE 도우미
 
 
 class Rope:
@@ -131,36 +132,36 @@ class Rope:
         if rt not in ("default", None):
             print(f"[kv_quant_sim] WARNING: rope_type={rt}; inverse rotation uses the current inv_freq", flush=True)
 
-    def cos_sin(self, t0: int, t1: int, dtype: torch.dtype, device) -> tuple[torch.Tensor, torch.Tensor]:
+    def CosSin(self, t0: int, t1: int, dtype: torch.dtype, device) -> tuple[torch.Tensor, torch.Tensor]:
         pos = torch.arange(t0, t1, device=device, dtype=torch.float32)
         freqs = pos[:, None] * self.inv_freq.to(device)[None, :]
         emb = torch.cat((freqs, freqs), dim=-1)
         cos = (emb.cos() * self.scaling).to(dtype).float()
         sin = (emb.sin() * self.scaling).to(dtype).float()
-        return cos, sin  # [T, D] float32, rounded like the model's cos/sin
+        return cos, sin  # [T, D] float32, rounded like the model's cos/sin // [T, D] float32, 모델의 cos/sin과 동일하게 반올림
 
 
-def _rot_half(x: torch.Tensor) -> torch.Tensor:
+def RotHalf(x: torch.Tensor) -> torch.Tensor:
     h = x.shape[-1] // 2
     return torch.cat((-x[..., h:], x[..., :h]), dim=-1)
 
 
-def rope_fwd(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+def RopeFwd(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
     """x [T, H, D] float32; cos/sin [T, D]."""
     c, s = cos[:, None, :], sin[:, None, :]
-    return x * c + _rot_half(x) * s
+    return x * c + RotHalf(x) * s
 
 
-def rope_inv(y: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+def RopeInv(y: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
     """Exact inverse of rope_fwd for the same (rounded) cos/sin: (y*c - rot(y)*s) / (c^2 + s^2)."""
     c, s = cos[:, None, :], sin[:, None, :]
-    return (y * c - _rot_half(y) * s) / (c * c + s * s)
+    return (y * c - RotHalf(y) * s) / (c * c + s * s)
 
 
-# ---------------------------------------------------------------- quant primitives
+# Quant primitives // 양자화 기본 연산
 
 
-def snap(xn: torch.Tensor, levels: torch.Tensor) -> torch.Tensor:
+def Snap(xn: torch.Tensor, levels: torch.Tensor) -> torch.Tensor:
     """Nearest level (levels sorted ascending, float32)."""
     if levels.numel() == 1:
         return levels.expand_as(xn).clone()
@@ -168,7 +169,7 @@ def snap(xn: torch.Tensor, levels: torch.Tensor) -> torch.Tensor:
     return levels[torch.bucketize(xn, mids)]
 
 
-def value_thresholds(x: torch.Tensor, pct: float) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+def ValueThresholds(x: torch.Tensor, pct: float) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
     """x [T, C] float32 -> (lo [T,1], hi [T,1], outlier mask or None). lo/hi = min/max of non-outliers."""
     n_out = int(round(x.shape[-1] * pct / 200.0))
     if n_out <= 0:
@@ -178,7 +179,7 @@ def value_thresholds(x: torch.Tensor, pct: float) -> tuple[torch.Tensor, torch.T
     return lo, hi, (x > hi) | (x < lo)
 
 
-def kmeans1d(x: torch.Tensor, k: int, iters: int = 100, tol: float = 1e-7) -> torch.Tensor:
+def Kmeans1d(x: torch.Tensor, k: int, iters: int = 100, tol: float = 1e-7) -> torch.Tensor:
     """Unweighted Lloyd 1-D k-means; init at the (i+0.5)/k data quantiles. Returns sorted float32 [k]."""
     xs = x.float().flatten().sort().values
     n = xs.numel()
@@ -187,14 +188,14 @@ def kmeans1d(x: torch.Tensor, k: int, iters: int = 100, tol: float = 1e-7) -> to
     idx0 = ((torch.arange(k, device=xs.device, dtype=torch.float64) + 0.5) / k * (n - 1)).long()
     c = xs[idx0].double()
     xd = xs.double()
-    # xd is sorted, so each cluster is a contiguous run: sums/counts from prefix sums (scatter_add_ into k
-    # bins is atomic-contention bound on this GPU, ~1 s per call)
+    # xd is sorted, so each cluster is a contiguous run: sums/counts from prefix sums (scatter_add_ into k // xd는 정렬되어 있어 각 클러스터가 연속 구간임: 누적합으로 합/개수 계산 (scatter_add_는
+    # bins is atomic-contention bound on this GPU, ~1 s per call) // 이 GPU에서 원자적 경합 병목으로 호출당 ~1초 소요)
     cs = torch.cat([torch.zeros(1, dtype=torch.float64, device=xs.device), xd.cumsum(0)])
     zero = torch.zeros(1, dtype=torch.long, device=xs.device)
     end = torch.full((1,), n, dtype=torch.long, device=xs.device)
     for _ in range(iters):
         mids = (c[1:] + c[:-1]) * 0.5
-        # same assignment as bucketize(xd, mids): cluster i holds mids[i-1] < x <= mids[i]
+        # Same assignment as bucketize(xd, mids): cluster i holds mids[i-1] < x <= mids[i] // bucketize(xd, mids)와 동일한 할당: 클러스터 i는 mids[i-1] < x <= mids[i] 범위를 가짐
         b = torch.cat([zero, torch.searchsorted(xd, mids, right=True), end])
         sums = cs[b[1:]] - cs[b[:-1]]
         cnt = (b[1:] - b[:-1]).double()
@@ -206,32 +207,32 @@ def kmeans1d(x: torch.Tensor, k: int, iters: int = 100, tol: float = 1e-7) -> to
     return c.float()
 
 
-# ---------------------------------------------------------------- calibration file
+# Calibration file // calibration 파일
 
 
 @functools.lru_cache(maxsize=2)
-def _load_calib(path_str: str) -> dict[str, Any]:
+def LoadCalibImpl(path_str: str) -> dict[str, Any]:
     return torch.load(path_str, map_location="cpu", weights_only=True)
 
 
-def load_calib(path: Path | None) -> dict[str, Any]:
+def LoadCalib(path: Path | None) -> dict[str, Any]:
     p = Path(path) if path is not None else DEFAULT_CALIB
     if not p.is_file():
         raise FileNotFoundError(
             f"KV quant calibration file {p} not found; build it with "
             f"`python adaptive_weight/kv_quant_sim.py calib --device cuda:0 --out {p}`"
         )
-    d = _load_calib(str(p.resolve()))
+    d = LoadCalibImpl(str(p.resolve()))
     if d.get("version") != CALIB_VERSION:
         raise RuntimeError(f"{p}: calibration version {d.get('version')} != {CALIB_VERSION}")
     return d
 
 
-def calib_rows(path: Path | None) -> list[int]:
-    return [int(r) for r in load_calib(path)["rows"]]
+def CalibRows(path: Path | None) -> list[int]:
+    return [int(r) for r in LoadCalib(path)["rows"]]
 
 
-def _q_index(pct: float) -> int:
+def QIndex(pct: float) -> int:
     side = pct / 200.0
     for i, q in enumerate(Q_LEVELS):
         if math.isclose(q, side, rel_tol=1e-9, abs_tol=1e-12):
@@ -239,14 +240,14 @@ def _q_index(pct: float) -> int:
     raise ValueError(f"outlier pct {pct} not calibrated; supported: {[round(200 * q, 4) for q in Q_LEVELS]}")
 
 
-# ---------------------------------------------------------------- quantizer
+# Quantizer // 양자화기
 
 
 class KVQuantizer:
     def __init__(self, spec: str, calib: dict[str, Any], model, calib_path: Path) -> None:
         self.spec = spec
-        self.scheme, self.bits, self.pct = parse_spec(spec)
-        self.per_prompt = spec_per_prompt(spec)
+        self.scheme, self.bits, self.pct = ParseSpec(spec)
+        self.per_prompt = SpecPerPrompt(spec)
         cfg = model.config
         self.n_layers = int(cfg.num_hidden_layers)
         self.kv_heads = int(cfg.num_key_value_heads)
@@ -258,8 +259,8 @@ class KVQuantizer:
         self.device = model.model.embed_tokens.weight.device
         self.rope = Rope(model)
         self.calib_path = str(calib_path)
-        qi = _q_index(self.pct)
-        k_lo = calib["k_qlo"][:, qi].to(self.device, torch.float32)  # [L, C]
+        qi = QIndex(self.pct)
+        k_lo = calib["k_qlo"][:, qi].to(self.device, torch.float32)  # [L, C] // [L, C] 하위 꼬리 임계값
         k_hi = calib["k_qhi"][:, qi].to(self.device, torch.float32)
         self.k_lo, self.k_hi = k_lo, k_hi
         self.k_c = (k_lo + k_hi) * 0.5
@@ -275,21 +276,21 @@ class KVQuantizer:
                 raise RuntimeError(f"{calib_path}: no k/v samples for nuq k-means")
             self.k_levels, self.v_levels = [], []
             for li in range(self.n_layers):
-                xs = calib["k_sample"][li].to(self.device, torch.float32)  # pre-RoPE [S, C]
+                xs = calib["k_sample"][li].to(self.device, torch.float32)  # pre-RoPE [S, C] // RoPE 이전 [S, C] 샘플
                 lo, hi = k_lo[li], k_hi[li]
                 xn = (xs - self.k_c[li]) / self.k_s[li]
                 xn = xn[(xs >= lo) & (xs <= hi)] if self.pct > 0 else xn.clamp(-1.0, 1.0).flatten()
-                self.k_levels.append(kmeans1d(xn, n_lv))
+                self.k_levels.append(Kmeans1d(xn, n_lv))
                 del xs, xn
                 vs = calib["v_sample"][li].to(self.device, torch.float32)
-                vlo, vhi, om = value_thresholds(vs, self.pct)
+                vlo, vhi, om = ValueThresholds(vs, self.pct)
                 vn = (vs - (vlo + vhi) * 0.5) / ((vhi - vlo) * 0.5).clamp_min(1e-6)
                 vn = vn[~om] if om is not None else vn.flatten()
-                self.v_levels.append(kmeans1d(vn, n_lv))
+                self.v_levels.append(Kmeans1d(vn, n_lv))
                 del vs, vn, om
         self.levels_s = time.perf_counter() - t0
 
-    def describe(self) -> dict[str, Any]:
+    def Describe(self) -> dict[str, Any]:
         d = {
             "spec": self.spec,
             "scheme": self.scheme,
@@ -297,19 +298,19 @@ class KVQuantizer:
             "pct": self.pct,
             "calib": self.calib_path,
             "levels_s": round(self.levels_s, 3),
-            "bytes_per_token": bytes_per_token(self.spec, self.n_layers, self.dims),
+            "bytes_per_token": BytesPerToken(self.spec, self.n_layers, self.dims),
         }
         if self.per_prompt:
             d["per_prompt"] = True
         return d
 
-    # ------------------------------------------------------------ per chunk
-    def _quant_k(self, x: torch.Tensor, li: int, thr: float | None = None) -> tuple[torch.Tensor, int]:
+    # Per chunk // 청크별 처리
+    def QuantK(self, x: torch.Tensor, li: int, thr: float | None = None) -> tuple[torch.Tensor, int]:
         """x [T, C] pre-RoPE float32 -> dequantized, #outliers. thr (per-prompt specs): exact only where
         the clip error max(x - hi, lo - x) > thr (thr >= 0)."""
         lo, hi, c, s = self.k_lo[li], self.k_hi[li], self.k_c[li], self.k_s[li]
         xn = ((x - c) / s).clamp_(-1.0, 1.0)
-        dq = snap(xn, self.k_levels[li]) * s + c
+        dq = Snap(xn, self.k_levels[li]) * s + c
         if thr is not None:
             om = torch.maximum(x - hi, lo - x) > thr
             return torch.where(om, x, dq), int(om.sum())
@@ -318,18 +319,18 @@ class KVQuantizer:
             return torch.where(om, x, dq), int(om.sum())
         return dq, 0
 
-    def _k_budget_thr(self, K: torch.Tensor, b: int, li: int, n_tokens: int, chunk: int) -> float:
+    def KBudgetThr(self, k: torch.Tensor, b: int, li: int, n_tokens: int, chunk: int) -> float:
         """Per-prompt specs, pass 1 over tokens 1..n_tokens-1 of K[b]: budget = floor(n_elems*pct/100);
         returns the (budget+1)-th largest positive clip error (0.0 if fewer), so error > thr keeps <= budget."""
-        H, D = K.shape[1], K.shape[3]
-        budget = int(math.floor((n_tokens - 1) * H * D * self.pct / 100.0 + 1e-6))
+        h, d = k.shape[1], k.shape[3]
+        budget = int(math.floor((n_tokens - 1) * h * d * self.pct / 100.0 + 1e-6))
         lo, hi = self.k_lo[li], self.k_hi[li]
         cand = []
         for a in range(1, n_tokens, chunk):
             e = min(n_tokens, a + chunk)
-            cos, sin = self.rope.cos_sin(a, e, K.dtype, K.device)
-            xk = K[b, :, a:e, :].float().permute(1, 0, 2)
-            pre = rope_inv(xk, cos, sin).reshape(e - a, H * D)
+            cos, sin = self.rope.CosSin(a, e, k.dtype, k.device)
+            xk = k[b, :, a:e, :].float().permute(1, 0, 2)
+            pre = RopeInv(xk, cos, sin).reshape(e - a, h * d)
             err = torch.maximum(pre - hi, lo - pre).flatten()
             err = err[err > 0]
             if err.numel() > budget + 1:
@@ -343,27 +344,27 @@ class KVQuantizer:
             return 0.0
         return float(cand.topk(budget + 1, sorted=True).values[-1])
 
-    def _quant_v(self, x: torch.Tensor, li: int) -> tuple[torch.Tensor, int]:
-        lo, hi, om = value_thresholds(x, self.pct)
+    def QuantV(self, x: torch.Tensor, li: int) -> tuple[torch.Tensor, int]:
+        lo, hi, om = ValueThresholds(x, self.pct)
         c = (lo + hi) * 0.5
         s = ((hi - lo) * 0.5).clamp_min(1e-6)
         xn = ((x - c) / s).clamp_(-1.0, 1.0)
-        dq = snap(xn, self.v_levels[li]) * s + c
+        dq = Snap(xn, self.v_levels[li]) * s + c
         if om is not None:
             return torch.where(om, x, dq), int(om.sum())
         return dq, 0
 
     @staticmethod
-    def _buffers(layer) -> tuple[torch.Tensor, torch.Tensor, int]:
+    def Buffers(layer) -> tuple[torch.Tensor, torch.Tensor, int]:
         kb = getattr(layer, "kb", None)
-        if kb is not None:  # kv_prealloc._PreallocLayer
+        if kb is not None:  # kv_prealloc._PreallocLayer // kv_prealloc._PreallocLayer 인스턴스
             return layer.kb, layer.vb, int(layer.length)
         if getattr(layer, "keys", None) is None:
             raise RuntimeError("cache layer has no keys")
         return layer.keys, layer.values, int(layer.get_seq_length())
 
     @torch.inference_mode()
-    def quantize_cache_(self, cache, n_tokens: int, chunk: int = CHUNK) -> dict[str, Any]:
+    def QuantizeCache(self, cache, n_tokens: int, chunk: int = CHUNK) -> dict[str, Any]:
         """Quantize-dequantize tokens 1..n_tokens-1 of every layer's K and V in place (token 0 exact)."""
         dev = self.device
         torch.cuda.synchronize(dev)
@@ -376,41 +377,41 @@ class KVQuantizer:
         k_err, v_err = [], []
         n_out_k = n_out_v = n_el = 0
         for li, layer in enumerate(layers):
-            K, V, length = self._buffers(layer)
+            k, v, length = self.Buffers(layer)
             if n_tokens > length:
                 raise RuntimeError(f"layer {li}: n_tokens={n_tokens} > cached {length}")
-            B, H, _, D = K.shape
-            if H * D != self.dims:
-                raise RuntimeError(f"layer {li}: cache K {tuple(K.shape)} != {self.kv_heads}x{self.head_dim}")
+            batch_sz, h, _, d = k.shape
+            if h * d != self.dims:
+                raise RuntimeError(f"layer {li}: cache K {tuple(k.shape)} != {self.kv_heads}x{self.head_dim}")
             dk = nk = dv = nv = 0.0
-            for b in range(B):
-                thr = self._k_budget_thr(K, b, li, n_tokens, chunk) if self.per_prompt else None
+            for b in range(batch_sz):
+                thr = self.KBudgetThr(k, b, li, n_tokens, chunk) if self.per_prompt else None
                 for a in range(1, n_tokens, chunk):
                     e = min(n_tokens, a + chunk)
-                    T = e - a
-                    cos, sin = self.rope.cos_sin(a, e, K.dtype, K.device)
-                    # keys: post-RoPE -> pre-RoPE -> quant -> RoPE -> write back
-                    kview = K[b, :, a:e, :]
-                    xk = kview.float().permute(1, 0, 2)  # [T, H, D]
-                    pre = rope_inv(xk, cos, sin).reshape(T, H * D)
-                    q, no = self._quant_k(pre, li, thr)
+                    t = e - a
+                    cos, sin = self.rope.CosSin(a, e, k.dtype, k.device)
+                    # Keys: post-RoPE -> pre-RoPE -> quant -> RoPE -> write back // Key: RoPE 이후 -> RoPE 이전 -> 양자화 -> RoPE -> 다시 기록
+                    kview = k[b, :, a:e, :]
+                    xk = kview.float().permute(1, 0, 2)  # [T, H, D] // [T, H, D] 형태
+                    pre = RopeInv(xk, cos, sin).reshape(t, h * d)
+                    q, no = self.QuantK(pre, li, thr)
                     n_out_k += no
-                    post = rope_fwd(q.view(T, H, D), cos, sin).to(K.dtype)
+                    post = RopeFwd(q.view(t, h, d), cos, sin).to(k.dtype)
                     dk += float((post.float() - xk).pow(2).sum())
                     nk += float(xk.pow(2).sum())
                     kview.copy_(post.permute(1, 0, 2))
                     del xk, pre, q, post
-                    # values: per token vector
-                    vview = V[b, :, a:e, :]
-                    xv = vview.float().permute(1, 0, 2).reshape(T, H * D)
-                    q, no = self._quant_v(xv, li)
+                    # Values: per token vector // Value: 토큰별 벡터 양자화
+                    vview = v[b, :, a:e, :]
+                    xv = vview.float().permute(1, 0, 2).reshape(t, h * d)
+                    q, no = self.QuantV(xv, li)
                     n_out_v += no
-                    qv = q.to(V.dtype)
+                    qv = q.to(v.dtype)
                     dv += float((qv.float() - xv).pow(2).sum())
                     nv += float(xv.pow(2).sum())
-                    vview.copy_(qv.view(T, H, D).permute(1, 0, 2))
+                    vview.copy_(qv.view(t, h, d).permute(1, 0, 2))
                     del xv, q, qv
-                    n_el += T * H * D
+                    n_el += t * h * d
             k_err.append(math.sqrt(dk / nk) if nk > 0 else 0.0)
             v_err.append(math.sqrt(dv / nv) if nv > 0 else 0.0)
         torch.cuda.synchronize(dev)
@@ -431,50 +432,50 @@ class KVQuantizer:
         }
 
 
-def load_quantizer(spec: str, calib_path: Path | None, model) -> KVQuantizer:
-    parse_spec(spec)
+def LoadQuantizer(spec: str, calib_path: Path | None, model) -> KVQuantizer:
+    ParseSpec(spec)
     p = Path(calib_path) if calib_path is not None else DEFAULT_CALIB
-    return KVQuantizer(spec, load_calib(p), model, p)
+    return KVQuantizer(spec, LoadCalib(p), model, p)
 
 
-# ---------------------------------------------------------------- calib CLI
+# Calib CLI // calibration CLI 진입점
 
 
-def cmd_calib(args) -> int:
+def CmdCalib(args) -> int:
     from transformers import AutoTokenizer
 
-    from build_nested_layer_rank import heldout_samples
+    from build_nested_layer_rank import HeldoutSamples
     from kv_prealloc import PreallocCache
-    from nested_linear import bit_states, load_nested_model, widths_for_ckpt
+    from nested_linear import BitStates, LoadNestedModel, WidthsForCkpt
 
     t_all = time.perf_counter()
     dev = torch.device(args.device)
     torch.cuda.set_device(dev)
 
-    def log(msg: str) -> None:
+    def Log(msg: str) -> None:
         print(f"[kvq-calib +{time.perf_counter() - t_all:7.1f}s] {msg}", flush=True)
 
     tok = AutoTokenizer.from_pretrained(str(args.bf16_dir))
-    seqs, rows, scanned = heldout_samples(args.parquet_dir, tok, args.samples, args.seq_len, args.seed)
-    log(f"{len(seqs)}x{args.seq_len} held-out docs (seed {args.seed}, {scanned} scanned) rows={rows}")
-    _, widths = widths_for_ckpt(args.ckpt_dir)
-    keep = bit_states(widths)[0]
-    _, model, info = load_nested_model(args.bf16_dir, args.ckpt_dir, keep, str(dev), log=log)
+    seqs, rows, scanned = HeldoutSamples(args.parquet_dir, tok, args.samples, args.seq_len, args.seed)
+    Log(f"{len(seqs)}x{args.seq_len} held-out docs (seed {args.seed}, {scanned} scanned) rows={rows}")
+    _, widths = WidthsForCkpt(args.ckpt_dir)
+    keep = BitStates(widths)[0]
+    _, model, info = LoadNestedModel(args.bf16_dir, args.ckpt_dir, keep, str(dev), log=Log)
     cfg = model.config
-    L = int(cfg.num_hidden_layers)
-    H = int(cfg.num_key_value_heads)
-    D = int(getattr(cfg, "head_dim", None) or cfg.hidden_size // cfg.num_attention_heads)
-    C = H * D
+    l = int(cfg.num_hidden_layers)
+    h = int(cfg.num_key_value_heads)
+    head_d = int(getattr(cfg, "head_dim", None) or cfg.hidden_size // cfg.num_attention_heads)
+    c = h * head_d
     rope = Rope(model)
-    per_doc = args.seq_len - 1  # token 0 excluded
+    per_doc = args.seq_len - 1  # Token 0 excluded // 토큰 0 제외
     n_all = len(seqs) * per_doc
-    S = min(args.kmeans_tokens, n_all)
+    s = min(args.kmeans_tokens, n_all)
     g = torch.Generator().manual_seed(args.seed)
-    pick = torch.randperm(n_all, generator=g)[:S].sort().values
-    k_all: list[list[torch.Tensor]] = [[] for _ in range(L)]
-    k_smp: list[list[torch.Tensor]] = [[] for _ in range(L)]
-    v_smp: list[list[torch.Tensor]] = [[] for _ in range(L)]
-    cache = PreallocCache(L, args.seq_len)
+    pick = torch.randperm(n_all, generator=g)[:s].sort().values
+    k_all: list[list[torch.Tensor]] = [[] for _ in range(l)]
+    k_smp: list[list[torch.Tensor]] = [[] for _ in range(l)]
+    v_smp: list[list[torch.Tensor]] = [[] for _ in range(l)]
+    cache = PreallocCache(l, args.seq_len)
     with torch.inference_mode():
         for d, ids in enumerate(seqs):
             cache.reset()
@@ -483,31 +484,31 @@ def cmd_calib(args) -> int:
             sel = pick[(pick >= d * per_doc) & (pick < (d + 1) * per_doc)] - d * per_doc
             sel = sel.to(dev)
             for li, layer in enumerate(cache.layers):
-                K = layer.kb[0, :, 1 : args.seq_len, :]  # [H, T, D] post-RoPE, tokens 1..
-                cos, sin = rope.cos_sin(1, args.seq_len, K.dtype, K.device)
-                pre = rope_inv(K.float().permute(1, 0, 2), cos, sin).reshape(per_doc, C)
+                k_tensor = layer.kb[0, :, 1 : args.seq_len, :]  # [H, T, D] post-RoPE, tokens 1.. // [H, T, D] RoPE 이후, 토큰 1..
+                cos, sin = rope.CosSin(1, args.seq_len, k_tensor.dtype, k_tensor.device)
+                pre = RopeInv(k_tensor.float().permute(1, 0, 2), cos, sin).reshape(per_doc, c)
                 k_all[li].append(pre.to(torch.float16).cpu())
                 k_smp[li].append(pre.index_select(0, sel).to(torch.float16).cpu())
-                V = layer.vb[0, :, 1 : args.seq_len, :].float().permute(1, 0, 2).reshape(per_doc, C)
-                v_smp[li].append(V.index_select(0, sel).to(torch.float16).cpu())
-                del K, pre, V
+                v_tensor = layer.vb[0, :, 1 : args.seq_len, :].float().permute(1, 0, 2).reshape(per_doc, c)
+                v_smp[li].append(v_tensor.index_select(0, sel).to(torch.float16).cpu())
+                del k_tensor, pre, v_tensor
             del x
-            log(f"doc {d + 1}/{len(seqs)} prefilled")
+            Log(f"doc {d + 1}/{len(seqs)} prefilled")
     del cache
     torch.cuda.empty_cache()
 
-    Q = len(Q_LEVELS)
-    k_qlo = torch.empty((L, Q, C), dtype=torch.float32)
-    k_qhi = torch.empty((L, Q, C), dtype=torch.float32)
-    for li in range(L):
-        xs = torch.cat(k_all[li], 0).to(dev, torch.float32).sort(dim=0).values  # [N, C]
+    quantizer = len(Q_LEVELS)
+    k_qlo = torch.empty((l, quantizer, c), dtype=torch.float32)
+    k_qhi = torch.empty((l, quantizer, c), dtype=torch.float32)
+    for li in range(l):
+        xs = torch.cat(k_all[li], 0).to(dev, torch.float32).sort(dim=0).values  # [N, C] // [N, C] 정렬된 키 텐서
         k_all[li] = []
-        N = xs.shape[0]
+        n = xs.shape[0]
         for qi, q in enumerate(Q_LEVELS):
             for out, qq in ((k_qlo, q), (k_qhi, 1.0 - q)):
-                pos = qq * (N - 1)
+                pos = qq * (n - 1)
                 i0 = int(math.floor(pos))
-                i1 = min(i0 + 1, N - 1)
+                i1 = min(i0 + 1, n - 1)
                 fr = pos - i0
                 out[li, qi] = (xs[i0] + fr * (xs[i1] - xs[i0])).cpu()
         del xs
@@ -522,28 +523,28 @@ def cmd_calib(args) -> int:
         "ckpt_dir": str(args.ckpt_dir),
         "bf16_dir": str(args.bf16_dir),
         "keep_bits": keep,
-        "n_layers": L,
-        "kv_heads": H,
-        "head_dim": D,
+        "n_layers": l,
+        "kv_heads": h,
+        "head_dim": head_d,
         "token0_excluded": True,
         "key_domain": "pre-RoPE (inverse rotation of cached keys)",
         "q_levels": torch.tensor(Q_LEVELS, dtype=torch.float64),
         "k_qlo": k_qlo,
         "k_qhi": k_qhi,
-        "kmeans_tokens": S,
-        "k_sample": torch.stack([torch.cat(t, 0) for t in k_smp]),  # [L, S, C] fp16 pre-RoPE
-        "v_sample": torch.stack([torch.cat(t, 0) for t in v_smp]),  # [L, S, C] fp16
+        "kmeans_tokens": s,
+        "k_sample": torch.stack([torch.cat(t, 0) for t in k_smp]),  # [L, S, C] fp16 pre-RoPE // [L, S, C] fp16 RoPE 이전 샘플
+        "v_sample": torch.stack([torch.cat(t, 0) for t in v_smp]),  # [L, S, C] fp16 // [L, S, C] fp16 샘플
         "load_info": {k: (v if isinstance(v, (int, float, str)) else str(v)) for k, v in info.items()},
     }
     args.out.parent.mkdir(parents=True, exist_ok=True)
     torch.save(payload, args.out)
     rng = (k_qhi[:, Q_LEVELS.index(0.005)] - k_qlo[:, Q_LEVELS.index(0.005)]).mean(-1)
-    log(f"mean per-channel key range at o1 by layer: {[round(float(r), 3) for r in rng]}")
-    log(f"wrote {args.out} ({args.out.stat().st_size / 2**20:.1f} MiB)")
+    Log(f"mean per-channel key range at o1 by layer: {[round(float(r), 3) for r in rng]}")
+    Log(f"wrote {args.out} ({args.out.stat().st_size / 2**20:.1f} MiB)")
     return 0
 
 
-def main() -> int:
+def Main() -> int:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
     c = sub.add_parser("calib", help="build the per-layer KV calibration file")
@@ -558,9 +559,9 @@ def main() -> int:
     c.add_argument("--parquet-dir", type=Path, default=PARQUET_DIR)
     args = p.parse_args()
     if args.cmd == "calib":
-        return cmd_calib(args)
+        return CmdCalib(args)
     return 1
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(Main())

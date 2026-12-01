@@ -36,16 +36,16 @@ import torch
 HIPCC = os.environ.get("NESTED_HIPCC", "/usr/bin/hipcc")
 CACHE = Path(os.environ.get("NESTED_KERNEL_CACHE", str(Path.home() / ".cache" / "nested_kernels")))
 
-# (width, master bit position of the field's LSB) per present field, in _seg_fields order.
+# (width, master bit position of the field's LSB) per present field, in _seg_fields order. // 존재하는 필드별 (비트 폭, 마스터 비트 LSB 위치), _seg_fields 순서
 MODES: list[tuple[tuple[int, int], ...]] = [
-    ((2, 6), (1, 5), (1, 4), (4, 0)),  # 843 @ 8
-    ((2, 6), (1, 5), (1, 4)),  # 843 @ 4
-    ((2, 6), (1, 5)),  # 843 @ 3
-    ((2, 6), (2, 4), (4, 0)),  # 842 @ 8
-    ((2, 6), (2, 4)),  # 842 @ 4
-    ((2, 6),),  # 842 @ 2
+    ((2, 6), (1, 5), (1, 4), (4, 0)),  # 843 at 8-bit // 843 8비트 모드
+    ((2, 6), (1, 5), (1, 4)),  # 843 at 4-bit // 843 4비트 모드
+    ((2, 6), (1, 5)),  # 843 at 3-bit // 843 3비트 모드
+    ((2, 6), (2, 4), (4, 0)),  # 842 at 8-bit // 842 8비트 모드
+    ((2, 6), (2, 4)),  # 842 at 4-bit // 842 4비트 모드
+    ((2, 6),),  # 842 at 2-bit // 842 2비트 모드
 ]
-# (rows per wave, tokens per block) variants of the GEMV kernel
+# (rows per wave, tokens per block) variants of the GEMV kernel // GEMV 커널의 (웨이브당 행 수, 블록당 토큰 수) 변형 목록
 RT = [(1, 1), (2, 1), (4, 1), (1, 2), (2, 2), (1, 4), (2, 4), (1, 8), (2, 8), (1, 16)]
 
 _SRC_BODY = r"""
@@ -87,7 +87,7 @@ DEVI uint32_t extract(const uint32_t (&L)[4][4], int b, int d) {
 #define CODE(Lr, b, d) (extract<W0, P0>(Lr##0, b, d) | extract<W1, P1>(Lr##1, b, d) | \
                         extract<W2, P2>(Lr##2, b, d) | extract<W3, P3>(Lr##3, b, d))
 
-// xp[t, j] = x[t, perm[j]] (fp32), X[t, g] = sum_{j in g} xp[t, j]. grid (G, T), block 128.
+// xp[t, j] = x[t, perm[j]] (fp32), X[t, g] = sum_{j in g} xp[t, j]. grid (G, T), block 128. // xp[t, j] = x[t, perm[j]] (fp32), X[t, g] = 그룹 g 내 합; grid (G, T), block 128
 __global__ __launch_bounds__(128) void prep_k(const __half* __restrict__ x, const int64_t* __restrict__ perm,
                                               float* __restrict__ xp, float* __restrict__ X, int in, int G) {
   const int g = blockIdx.x, t = blockIdx.y;
@@ -102,7 +102,7 @@ __global__ __launch_bounds__(128) void prep_k(const __half* __restrict__ x, cons
   if (threadIdx.x == 0) X[(size_t)t * G + g] = (s[0] + s[1]) + (s[2] + s[3]);
 }
 
-// One wave per R rows; lanes stride over 16-byte chunks of the C8 range; TT tokens per block.
+// One wave per R rows; lanes stride over 16-byte chunks of the C8 range; TT tokens per block. // R행당 웨이브 1개; 레인은 C8 범위의 16바이트 청크를 스트라이드; 블록당 TT개 토큰 처리
 template <FIELD_TPL, int R, int TT>
 __global__ __launch_bounds__(256) void gemv_k(FIELD_ARGS, const __half* __restrict__ scale,
                                               const __half* __restrict__ zero, float offset,
@@ -165,7 +165,7 @@ __global__ __launch_bounds__(256) void gemv_k(FIELD_ARGS, const __half* __restri
       }
     }
   }
-  // zero term: sum_g scale * (zero - offset) * X[t, g]
+  // Zero term: sum_g scale * (zero - offset) * X[t, g] // 영점 항: sum_g scale * (zero - offset) * X[t, g]
 #pragma unroll
   for (int r = 0; r < R; ++r) {
     const size_t o = (size_t)(row0 + r);
@@ -189,11 +189,11 @@ __global__ __launch_bounds__(256) void gemv_k(FIELD_ARGS, const __half* __restri
 typedef _Float16 h2 __attribute__((ext_vector_type(2)));
 DEVI h2 as_h2(uint32_t u) { return __builtin_bit_cast(h2, u); }
 
-// T = 1 GEMV. x[perm] lives in LDS as fp16 (GATHER: gathered in-kernel, else copied from xp16 written by
-// prep16_k), X[g] in LDS as fp32. Codes are turned into fp16 (1024 + q) with v_perm, one packed fp16 subtract
-// of (1024 + zero) gives q - zero exactly; v_dot2 (fp32 accumulate); + offset * scale * X[g] per group at the
-// end. Blocks are persistent over
-// rows; each wave does R rows at a time; lanes stride over 16-byte chunks of the C8 range.
+// T = 1 GEMV. x[perm] lives in LDS as fp16 (GATHER: gathered in-kernel, else copied from xp16 written by // T = 1 GEMV; x[perm]은 LDS에 fp16으로 상주(GATHER 시 커널 내 gather, 아니면 prep16_k의 xp16 복사)
+// prep16_k), X[g] in LDS as fp32. Codes are turned into fp16 (1024 + q) with v_perm, one packed fp16 subtract // X[g]는 LDS에 fp32로 상주; v_perm으로 코드를 fp16(1024 + q)으로 변환 후 (1024 + zero)를 패킹 fp16 뺄셈하여
+// of (1024 + zero) gives q - zero exactly; v_dot2 (fp32 accumulate); + offset * scale * X[g] per group at the // 정확한 q - zero 계산; v_dot2(fp32 누적); 마지막에 그룹별 + offset * scale * X[g] 합산
+// end. Blocks are persistent over // 블록은 행에 대해 영속적이며
+// rows; each wave does R rows at a time; lanes stride over 16-byte chunks of the C8 range. // 각 웨이브가 한 번에 R행씩 처리하고 레인은 C8 범위의 16바이트 청크를 스트라이드함
 template <FIELD_TPL, int R, int GATHER>
 __global__ __launch_bounds__(256) void gemv1_k(FIELD_ARGS, const __half* __restrict__ scale,
                                                const __half* __restrict__ zero, float zoff,
@@ -201,8 +201,8 @@ __global__ __launch_bounds__(256) void gemv1_k(FIELD_ARGS, const __half* __restr
                                                const __half* __restrict__ xp16, const float* __restrict__ Xg,
                                                __half* __restrict__ y, int out, int in) {
   extern __shared__ uint32_t lds[];
-  uint32_t* xs = lds;                              // in/2 half2
-  float* Xs = reinterpret_cast<float*>(lds + (in >> 1));  // G floats
+  uint32_t* xs = lds;                              // in/2 half2 // in/2개의 half2
+  float* Xs = reinterpret_cast<float*>(lds + (in >> 1));  // G floats // G개의 float
   const int lane = threadIdx.x & 31;
   const int wave = threadIdx.x >> 5;
   const int nw = blockDim.x >> 5;
@@ -246,7 +246,7 @@ __global__ __launch_bounds__(256) void gemv1_k(FIELD_ARGS, const __half* __restr
       }
       const int gb = a0 >> 7;
       float s[R][8];
-      h2 zz[R][8];  // 1024 + zero in fp16 (exact: zero is an integer < 256)
+      h2 zz[R][8];  // 1024 + zero in fp16 (exact: zero is an integer < 256) // fp16의 1024 + zero (zero < 256 정수이므로 정확함)
 #pragma unroll
       for (int r = 0; r < R; ++r)
 #pragma unroll
@@ -280,7 +280,7 @@ __global__ __launch_bounds__(256) void gemv1_k(FIELD_ARGS, const __half* __restr
 #pragma unroll
     for (int r = 0; r < R; ++r) {
       const size_t o = (size_t)(row0 + r);
-      if (zoff != 0.f)  // + offset * sum_g scale[o,g] * X[g]
+      if (zoff != 0.f)  // + offset * sum_g scale[o,g] * X[g] // + offset * sum_g scale[o,g] * X[g] 보정
         for (int g = lane; g < G; g += 32) part[r] = fmaf(__half2float(scale[o * G + g]) * zoff, Xs[g], part[r]);
       float v = part[r];
 #pragma unroll
@@ -290,7 +290,7 @@ __global__ __launch_bounds__(256) void gemv1_k(FIELD_ARGS, const __half* __restr
   }
 }
 
-// xp16[j] = x[perm[j]] (fp16), X[g] = sum_{j in g} (fp32). grid (G), block 128. T = 1.
+// xp16[j] = x[perm[j]] (fp16), X[g] = sum_{j in g} (fp32). grid (G), block 128. T = 1. // xp16[j] = x[perm[j]] (fp16), X[g] = 그룹 g 내 합 (fp32); grid (G), block 128, T = 1
 __global__ __launch_bounds__(128) void prep16_k(const __half* __restrict__ x, const int64_t* __restrict__ perm,
                                                 __half* __restrict__ xp, float* __restrict__ X) {
   const int g = blockIdx.x;
@@ -306,15 +306,15 @@ __global__ __launch_bounds__(128) void prep16_k(const __half* __restrict__ x, co
   if (threadIdx.x == 0) X[g] = (s[0] + s[1]) + (s[2] + s[3]);
 }
 
-// Up to 3 matrices sharing one input (q/k/v, gate/up): rows [end[m-1], end[m]) of the concatenation belong to
-// matrix m. Same math and layout as gemv1_k (GATHER = 0); one launch for the sibling group.
+// Up to 3 matrices sharing one input (q/k/v, gate/up): rows [end[m-1], end[m]) of the concatenation belong to // 하나의 입력을 공유하는 최대 3개 행렬(q/k/v, gate/up): 연결된 행 [end[m-1], end[m])이 행렬 m에 속함
+// matrix m. Same math and layout as gemv1_k (GATHER = 0); one launch for the sibling group. // gemv1_k(GATHER = 0)와 동일한 수식 및 레이아웃; 형제 그룹을 1회 커널 실행으로 처리
 struct MSet {
   const uint8_t* f[3][4];
   const __half* scale[3];
   const __half* zero[3];
   __half* y[3];
   int end[3];
-  const __half* res;  // optional residual for matrix 0: y = fp16(fp16(acc) + res) (decode_step.py)
+  const __half* res;  // Optional residual for matrix 0: y = fp16(fp16(acc) + res) (decode_step.py) // 행렬 0용 선택적 잔차: y = fp16(fp16(acc) + res) (decode_step.py)
 };
 
 template <FIELD_TPL, int R>
@@ -413,7 +413,7 @@ __global__ __launch_bounds__(256) void gemv1m_k(MSet ms, float zoff, const __hal
   }
 }
 
-// xp16[t, j] = x[t, perm[j]] (fp16), X[t, g] (fp32). grid (G, T), block 128.
+// xp16[t, j] = x[t, perm[j]] (fp16), X[t, g] (fp32). grid (G, T), block 128. // 입력 치환(fp16) 및 그룹 합(fp32) 계산; 그리드 (G, T), 블록 128
 __global__ __launch_bounds__(128) void prep16t_k(const __half* __restrict__ x, const int64_t* __restrict__ perm,
                                                  __half* __restrict__ xp, float* __restrict__ X, int in, int G) {
   const int g = blockIdx.x, t = blockIdx.y;
@@ -429,8 +429,8 @@ __global__ __launch_bounds__(128) void prep16t_k(const __half* __restrict__ x, c
   if (threadIdx.x == 0) X[(size_t)t * G + g] = (s[0] + s[1]) + (s[2] + s[3]);
 }
 
-// 2 <= T <= 16 GEMV: TT tokens per block (blockIdx.y), fp16 xp16 read from global (L1/L2 resident), codes turned
-// into fp16 (q - zero) once per chunk and reused for all TT tokens with v_dot2; persistent blocks over rows.
+// 2 <= T <= 16 GEMV: TT tokens per block (blockIdx.y), fp16 xp16 read from global (L1/L2 resident), codes turned // 2 <= T <= 16 GEMV: 블록당 TT개 토큰(blockIdx.y), 전역 메모리(L1/L2 상주)에서 fp16 xp16 읽기
+// into fp16 (q - zero) once per chunk and reused for all TT tokens with v_dot2; persistent blocks over rows. // 청크당 한 번만 코드를 fp16(q - zero)으로 변환해 v_dot2로 TT개 토큰에 재사용; 행에 대해 영속 블록 사용
 template <FIELD_TPL, int TT>
 __global__ __launch_bounds__(256) void gemvt_k(FIELD_ARGS, const __half* __restrict__ scale,
                                                const __half* __restrict__ zero, float zoff,
@@ -502,7 +502,7 @@ __global__ __launch_bounds__(256) void gemvt_k(FIELD_ARGS, const __half* __restr
   }
 }
 
-// packed fields -> fp16 W[out, in]; ORIG: original column order (scatter through perm), else permuted.
+// Packed fields -> fp16 W[out, in]; ORIG: original column order (scatter through perm), else permuted. // 패킹된 필드 -> fp16 W[out, in]; ORIG이면 원래 열 순서(perm으로 scatter), 아니면 치환 순서
 template <FIELD_TPL, int ORIG>
 __global__ __launch_bounds__(256) void dequant_k(FIELD_ARGS, const __half* __restrict__ scale,
                                                  const __half* __restrict__ zero, float offset,
@@ -547,8 +547,8 @@ __global__ __launch_bounds__(256) void dequant_k(FIELD_ARGS, const __half* __res
   }
 }
 
-// packed fields -> fp16 W[out, in] in original column order: one block per row dequantizes the row (permuted
-// order, same math as dequant_k) into LDS, then writes W[o, j] = row[inv[j]] with 16-byte coalesced stores.
+// Packed fields -> fp16 W[out, in] in original column order: one block per row dequantizes the row (permuted // 패킹된 필드 -> 원래 열 순서의 fp16 W[out, in]: 행당 1개 블록이 행을 역양자화하여(치환 순서,
+// order, same math as dequant_k) into LDS, then writes W[o, j] = row[inv[j]] with 16-byte coalesced stores. // dequant_k와 동일 수식) LDS에 둔 뒤 16바이트 병합 저장으로 W[o, j] = row[inv[j]] 기록
 template <FIELD_TPL>
 __global__ __launch_bounds__(128) void dequant_orig_k(FIELD_ARGS, const __half* __restrict__ scale,
                                                       const __half* __restrict__ zero, float offset,
@@ -639,7 +639,7 @@ extern "C" int nk_gemv1(int mode, int R, int gather, int nwaves, int nblocks, co
   const size_t lds = (size_t)in * 2 + (size_t)G * 4;
   const int maxb = (out + R * nwaves - 1) / (R * nwaves);
   dim3 grid(nblocks > 0 && nblocks < maxb ? nblocks : maxb);
-  const float zoff = offset;  // codes enter v_dot2 as (1024 + q_shift) - (1024 + zero): exact integers in fp16
+  const float zoff = offset;  // Codes enter v_dot2 as (1024 + q_shift) - (1024 + zero): exact integers in fp16 // 코드는 (1024 + q_shift) - (1024 + zero)로 v_dot2에 입력: fp16의 정확한 정수 표현
   int ok = 0;
 #define G1_LAUNCH(M, W0, P0, W1, P1, W2, P2, W3, P3, R_, GA_)                                                 \
   case M:                                                                                                      \
@@ -657,8 +657,8 @@ extern "C" int nk_gemv1(int mode, int R, int gather, int nwaves, int nblocks, co
   return (int)hipGetLastError();
 }
 
-// P (host, uint64): per matrix m < 3: f0, f1, f2, f3, scale, zero, y at P[7m..7m+6]; row counts at P[21..23]
-// (0 for unused slots); P[24] residual for matrix 0 or 0. Runs prep16_k once (unless perm is null), then one gemv1m_k over all rows.
+// P (host, uint64): per matrix m < 3: f0, f1, f2, f3, scale, zero, y at P[7m..7m+6]; row counts at P[21..23] // P (호스트, uint64): 행렬 m < 3별 f0, f1, f2, f3, scale, zero, y가 P[7m..7m+6]에, 행 수가 P[21..23]에 위치
+// (0 for unused slots); P[24] residual for matrix 0 or 0. Runs prep16_k once (unless perm is null), then one gemv1m_k over all rows. // (미사용 슬롯은 0); P[24]는 행렬 0의 잔차 또는 0; prep16_k 1회 실행(perm이 null이 아닐 때) 후 전체 행에 gemv1m_k 1회 실행
 extern "C" int nk_gemv1m(int mode, int R, int nwaves, int nblocks, const uint64_t* P, float offset,
                          const void* perm, const void* x, void* xp16, void* X, int in, void* stream) {
   hipStream_t st = (hipStream_t)stream;
@@ -674,7 +674,7 @@ extern "C" int nk_gemv1m(int mode, int R, int nwaves, int nblocks, const uint64_
     ms.end[m] = acc;
   }
   ms.res = (const __half*)P[24];
-  if (perm)  // perm == nullptr: xp16 / X already prepared by the caller (decode_step.py)
+  if (perm)  // perm == nullptr: xp16 / X already prepared by the caller (decode_step.py) // perm == nullptr이면 호출자(decode_step.py)가 이미 xp16 / X를 준비함
     hipLaunchKernelGGL(prep16_k, dim3(G), dim3(128), 0, st, (const __half*)x, (const int64_t*)perm, (__half*)xp16,
                        (float*)X);
   const size_t lds = (size_t)in * 2 + (size_t)G * 4;
@@ -769,7 +769,7 @@ extern "C" int nk_dequant_orig(int mode, const void* f0_, const void* f1_, const
 """
 
 
-def _source() -> str:
+def Source() -> str:
     cases = []
     for m, fl in enumerate(MODES):
         fl = list(fl) + [(0, 0)] * (4 - len(fl))
@@ -785,16 +785,16 @@ _lib = None
 _err: str | None = None
 
 
-def _archs() -> list[str]:
+def Archs() -> list[str]:
     out = set()
     for i in range(torch.cuda.device_count()):
         out.add(torch.cuda.get_device_properties(i).gcnArchName.split(":")[0])
     return sorted(out)
 
 
-def build(verbose: bool = False) -> Path:
-    src = _source()
-    archs = _archs()
+def Build(Verbose: bool = False) -> Path:
+    src = Source()
+    archs = Archs()
     flags = ["-O3", "-fPIC", "-shared", "-std=c++17"] + [f"--offload-arch={a}" for a in archs]
     key = hashlib.sha256((src + "\0" + HIPCC + "\0" + " ".join(flags)).encode()).hexdigest()[:16]
     d = CACHE / key
@@ -810,13 +810,13 @@ def build(verbose: bool = False) -> Path:
     if cp.returncode:
         Path(tmp).unlink(missing_ok=True)
         raise RuntimeError(f"hipcc failed ({cp.returncode}): {' '.join(cmd)}\n{cp.stderr[-4000:]}")
-    if verbose and cp.stderr:
+    if Verbose and cp.stderr:
         print(cp.stderr[-4000:])
-    os.replace(tmp, so)  # atomic: concurrent builders race harmlessly
+    os.replace(tmp, so)  # Atomic: concurrent builders race harmlessly // 원자적 교체: 동시 빌더 간 경합이 안전함
     return so
 
 
-def lib():
+def Lib():
     """Load (building if needed) the kernel library; raises RuntimeError on failure (cached)."""
     global _lib, _err
     if _lib is not None:
@@ -827,29 +827,29 @@ def lib():
         if _err is not None:
             raise RuntimeError(_err)
         try:
-            so = build()
-            L = ctypes.CDLL(str(so))
+            so = Build()
+            l = ctypes.CDLL(str(so))
             vp, i32, f32 = ctypes.c_void_p, ctypes.c_int, ctypes.c_float
-            L.nk_gemv.restype = i32
-            L.nk_gemv.argtypes = [i32, i32, i32, i32] + [vp] * 6 + [f32] + [vp] * 5 + [i32] * 3 + [vp]
-            L.nk_gemv1.restype = i32
-            L.nk_gemv1.argtypes = [i32] * 5 + [vp] * 6 + [f32] + [vp] * 5 + [i32] * 2 + [vp]
-            L.nk_gemv1m.restype = i32
-            L.nk_gemv1m.argtypes = [i32] * 4 + [vp, f32] + [vp] * 4 + [i32, vp]
-            L.nk_gemvt.restype = i32
-            L.nk_gemvt.argtypes = [i32] * 4 + [vp] * 6 + [f32] + [vp] * 5 + [i32] * 3 + [vp]
-            L.nk_dequant.restype = i32
-            L.nk_dequant.argtypes = [i32, i32] + [vp] * 6 + [f32, vp, vp, i32, i32, vp]
-            L.nk_dequant_orig.restype = i32
-            L.nk_dequant_orig.argtypes = [i32] + [vp] * 6 + [f32, vp, vp, i32, i32, vp]
-            _lib = L
+            l.nk_gemv.restype = i32
+            l.nk_gemv.argtypes = [i32, i32, i32, i32] + [vp] * 6 + [f32] + [vp] * 5 + [i32] * 3 + [vp]
+            l.nk_gemv1.restype = i32
+            l.nk_gemv1.argtypes = [i32] * 5 + [vp] * 6 + [f32] + [vp] * 5 + [i32] * 2 + [vp]
+            l.nk_gemv1m.restype = i32
+            l.nk_gemv1m.argtypes = [i32] * 4 + [vp, f32] + [vp] * 4 + [i32, vp]
+            l.nk_gemvt.restype = i32
+            l.nk_gemvt.argtypes = [i32] * 4 + [vp] * 6 + [f32] + [vp] * 5 + [i32] * 3 + [vp]
+            l.nk_dequant.restype = i32
+            l.nk_dequant.argtypes = [i32, i32] + [vp] * 6 + [f32, vp, vp, i32, i32, vp]
+            l.nk_dequant_orig.restype = i32
+            l.nk_dequant_orig.argtypes = [i32] + [vp] * 6 + [f32, vp, vp, i32, i32, vp]
+            _lib = l
         except Exception as e:  # noqa: BLE001
             _err = f"{type(e).__name__}: {e}"
             raise RuntimeError(_err) from e
     return _lib
 
 
-def mode_of(seg_fields) -> int:
+def ModeOf(seg_fields) -> int:
     """MODES index for NestedLinear._seg_fields (list of [(buffer name, width), ...])."""
     pos, fl = 8, []
     for fields in seg_fields:
@@ -859,33 +859,33 @@ def mode_of(seg_fields) -> int:
     return MODES.index(tuple(fl))
 
 
-def _meta(nl) -> tuple:
+def Meta(nl) -> tuple:
     """(n_present, mode, offset, field buffer names), cached on the module per present-segment count."""
     m = nl.__dict__.get("_nk_meta")
     if m is None or m[0] != nl.n_present:
         names = [name for fields in nl._seg_fields for name, _f in fields]
-        m = (nl.n_present, mode_of(nl._seg_fields), (2 ** (8 - nl.bits) - 1) / 2, names)
+        m = (nl.n_present, ModeOf(nl._seg_fields), (2 ** (8 - nl.Bits) - 1) / 2, names)
         object.__setattr__(nl, "_nk_meta", m)
     return m
 
 
-def field_ptrs(nl, names=None) -> list[int]:
+def FieldPtrs(nl, names=None) -> list[int]:
     """Field data pointers taken from the current buffers (arena views / demote) at every call."""
     bufs = nl._buffers
-    ps = [bufs[n].data_ptr() for n in (names if names is not None else _meta(nl)[3])]
+    ps = [bufs[n].data_ptr() for n in (names if names is not None else Meta(nl)[3])]
     return ps + [0] * (4 - len(ps))
 
 
 _raw_stream = getattr(torch._C, "_cuda_getCurrentRawStream", None)
 
 
-def _stream(dev: torch.device) -> int:
+def Stream(dev: torch.device) -> int:
     if _raw_stream is not None:
         return _raw_stream(dev.index if dev.index is not None else torch.cuda.current_device())
     return torch.cuda.current_stream(dev).cuda_stream
 
 
-def _launch(dev: torch.device, fn, *args) -> int:
+def Launch(dev: torch.device, fn, *args) -> int:
     """hipLaunchKernel targets the current HIP device (not the stream's), so switch to dev if needed."""
     cur = torch.cuda.current_device()
     if dev.index is None or dev.index == cur:
@@ -897,43 +897,43 @@ def _launch(dev: torch.device, fn, *args) -> int:
         torch.cuda.set_device(cur)
 
 
-def gemv(nl, x2: torch.Tensor, R: int = 1, TT: int = 1, nwaves: int = 8) -> torch.Tensor:
+def Gemv(nl, x2: torch.Tensor, r_split: int = 1, TT: int = 1, nwaves: int = 8) -> torch.Tensor:
     """x2 fp16 [T, in] contiguous -> y fp16 [T, out]."""
-    L = lib()
-    T, n_in = x2.shape
+    l = Lib()
+    t, n_in = x2.shape
     dev = x2.device
-    G = n_in // 128
-    xp = torch.empty((T, n_in), dtype=torch.float32, device=dev)
-    X = torch.empty((T, G), dtype=torch.float32, device=dev)
-    y = torch.empty((T, nl.out_features), dtype=torch.float16, device=dev)
-    f = field_ptrs(nl)
-    r = nl.bits
-    err = _launch(dev, L.nk_gemv, mode_of(nl._seg_fields), R, TT, nwaves, f[0], f[1], f[2], f[3], nl.scale.data_ptr(),
+    g = n_in // 128
+    xp = torch.empty((t, n_in), dtype=torch.float32, device=dev)
+    x = torch.empty((t, g), dtype=torch.float32, device=dev)
+    y = torch.empty((t, nl.out_features), dtype=torch.float16, device=dev)
+    f = FieldPtrs(nl)
+    r = nl.Bits
+    err = Launch(dev, l.nk_gemv, ModeOf(nl._seg_fields), r_split, TT, nwaves, f[0], f[1], f[2], f[3], nl.scale.data_ptr(),
                     nl.zero.data_ptr(), (2 ** (8 - r) - 1) / 2, nl.perm.data_ptr(), x2.data_ptr(), xp.data_ptr(),
-                    X.data_ptr(), y.data_ptr(), nl.out_features, n_in, T, _stream(dev))
+                    x.data_ptr(), y.data_ptr(), nl.out_features, n_in, t, Stream(dev))
     if err:
         raise RuntimeError(f"nk_gemv error {err}")
     return y
 
 
-def gemv1(nl, x1: torch.Tensor, R: int = 1, gather: int = 0, nwaves: int = 8, nblocks: int = 0) -> torch.Tensor:
+def Gemv1(nl, x1: torch.Tensor, r: int = 1, gather: int = 0, nwaves: int = 8, nblocks: int = 0) -> torch.Tensor:
     """x1 fp16 [1, in] contiguous -> y fp16 [1, out]."""
-    L = _lib or lib()
+    l = _lib or Lib()
     n_in = x1.shape[-1]
     dev = x1.device
-    G = n_in // 128
-    _n, mode, offset, names = _meta(nl)
+    g = n_in // 128
+    _n, mode, offset, names = Meta(nl)
     if gather:
-        xp = X = x1.data_ptr()
-    else:  # one scratch allocation: xp16 [in] fp16, then X [G] fp32
-        scratch = torch.empty((n_in * 2 + G * 4,), dtype=torch.uint8, device=dev)
+        xp = x = x1.data_ptr()
+    else:  # One scratch allocation: xp16 [in] fp16, then X [G] fp32 // 단일 스크래치 할당: xp16 [in] fp16 다음 X [G] fp32
+        scratch = torch.empty((n_in * 2 + g * 4,), dtype=torch.uint8, device=dev)
         xp = scratch.data_ptr()
-        X = xp + n_in * 2
+        x = xp + n_in * 2
     y = torch.empty((1, nl.out_features), dtype=torch.float16, device=dev)
-    f = field_ptrs(nl, names)
-    err = _launch(dev, L.nk_gemv1, mode, R, gather, nwaves, nblocks, f[0], f[1], f[2], f[3],
+    f = FieldPtrs(nl, names)
+    err = Launch(dev, l.nk_gemv1, mode, r, gather, nwaves, nblocks, f[0], f[1], f[2], f[3],
                   nl.scale.data_ptr(), nl.zero.data_ptr(), offset, nl.perm.data_ptr(),
-                  x1.data_ptr(), xp, X, y.data_ptr(), nl.out_features, n_in, _stream(dev))
+                  x1.data_ptr(), xp, x, y.data_ptr(), nl.out_features, n_in, Stream(dev))
     if err:
         raise RuntimeError(f"nk_gemv1 error {err}")
     return y
@@ -947,19 +947,19 @@ class _Group:
     reused) + its version counter + the member's n_present, and are handed out once each.
     Not copied by copy.deepcopy (a copied module gets its own 1-member group on first use)."""
 
-    __slots__ = ("mods", "cache", "P", "outs")
+    __slots__ = ("mods", "cache", "p", "outs")
 
     def __init__(self, mods):
         self.mods = list(mods)
-        self.cache = None  # (x, x._version, {id(member): y}, n_present)
-        self.P = (ctypes.c_uint64 * 25)()
+        self.cache = None  # (x, x._version, {id(member): y}, n_present) // 캐시 튜플: (x, x._version, {id(member): y}, n_present)
+        self.p = (ctypes.c_uint64 * 25)()
         self.outs = [m.out_features for m in self.mods]
 
     def __deepcopy__(self, memo):
         return None
 
 
-def group_siblings(mods) -> bool:
+def GroupSiblings(mods) -> bool:
     """Attach a _Group to 2-3 NestedLinears that share their input; False (no change) if incompatible."""
     mods = list(mods)
     m0 = mods[0]
@@ -975,7 +975,7 @@ def group_siblings(mods) -> bool:
     return True
 
 
-def _group_gemv1(g: _Group, nl, x: torch.Tensor, x1: torch.Tensor, nb: int):
+def GroupGemv1(g: _Group, nl, x: torch.Tensor, x1: torch.Tensor, nb: int):
     """y [1, out] for nl from the group launch (or its cached share); None -> caller uses the single path."""
     c = g.cache
     if c is not None:
@@ -991,29 +991,29 @@ def _group_gemv1(g: _Group, nl, x: torch.Tensor, x1: torch.Tensor, nb: int):
     for m in mods:
         if m.n_present != n_p:
             return None
-    L = _lib or lib()
+    l = _lib or Lib()
     n_in = x1.shape[-1]
-    G = n_in // 128
-    _n, mode, offset, names = _meta(nl)
+    g_cnt = n_in // 128
+    _n, mode, offset, names = Meta(nl)
     outs = g.outs
     tot = sum(outs)
-    buf = torch.empty((tot * 2 + n_in * 2 + G * 4,), dtype=torch.uint8, device=x1.device)
+    buf = torch.empty((tot * 2 + n_in * 2 + g_cnt * 4,), dtype=torch.uint8, device=x1.device)
     b0 = buf.data_ptr()
     ys = buf[: tot * 2].view(torch.float16)
-    P = g.P
+    p = g.p
     vals = []
     a = 0
     res = {}
     for m, o in zip(mods, outs):
-        vals += field_ptrs(m, names)
+        vals += FieldPtrs(m, names)
         vals += (m.scale.data_ptr(), m.zero.data_ptr(), b0 + a * 2)
         res[id(m)] = ys[a: a + o].view(1, o)
         a += o
     vals += [0] * (21 - len(vals)) + outs + [0] * (3 - len(outs)) + [0]
-    P[:] = vals
+    p[:] = vals
     dev = x1.device
-    err = _launch(dev, L.nk_gemv1m, mode, 1, 8, nb, ctypes.addressof(P), offset, nl.perm.data_ptr(), x1.data_ptr(),
-                  b0 + tot * 2, b0 + tot * 2 + n_in * 2, n_in, _stream(dev))
+    err = Launch(dev, l.nk_gemv1m, mode, 1, 8, nb, ctypes.addressof(p), offset, nl.perm.data_ptr(), x1.data_ptr(),
+                  b0 + tot * 2, b0 + tot * 2 + n_in * 2, n_in, Stream(dev))
     if err:
         raise RuntimeError(f"nk_gemv1m error {err}")
     y = res.pop(id(nl))
@@ -1021,65 +1021,65 @@ def _group_gemv1(g: _Group, nl, x: torch.Tensor, x1: torch.Tensor, nb: int):
     return y
 
 
-def gemvt(nl, x2: torch.Tensor, TT: int = 4, nwaves: int = 8, nblocks: int = 0) -> torch.Tensor:
+def Gemvt(nl, x2: torch.Tensor, TT: int = 4, nwaves: int = 8, nblocks: int = 0) -> torch.Tensor:
     """x2 fp16 [T, in] contiguous, 2 <= T -> y fp16 [T, out] (fp16 x, v_dot2)."""
-    L = _lib or lib()
-    T, n_in = x2.shape
+    l = _lib or Lib()
+    t, n_in = x2.shape
     dev = x2.device
-    G = n_in // 128
-    _n, mode, offset, names = _meta(nl)
-    scratch = torch.empty((T * (n_in * 2 + G * 4),), dtype=torch.uint8, device=dev)
+    g = n_in // 128
+    _n, mode, offset, names = Meta(nl)
+    scratch = torch.empty((t * (n_in * 2 + g * 4),), dtype=torch.uint8, device=dev)
     xp = scratch.data_ptr()
-    X = xp + T * n_in * 2
-    y = torch.empty((T, nl.out_features), dtype=torch.float16, device=dev)
-    f = field_ptrs(nl, names)
-    err = _launch(dev, L.nk_gemvt, mode, TT, nwaves, nblocks, f[0], f[1], f[2], f[3], nl.scale.data_ptr(),
-                  nl.zero.data_ptr(), offset, nl.perm.data_ptr(), x2.data_ptr(), xp, X, y.data_ptr(),
-                  nl.out_features, n_in, T, _stream(dev))
+    x = xp + t * n_in * 2
+    y = torch.empty((t, nl.out_features), dtype=torch.float16, device=dev)
+    f = FieldPtrs(nl, names)
+    err = Launch(dev, l.nk_gemvt, mode, TT, nwaves, nblocks, f[0], f[1], f[2], f[3], nl.scale.data_ptr(),
+                  nl.zero.data_ptr(), offset, nl.perm.data_ptr(), x2.data_ptr(), xp, x, y.data_ptr(),
+                  nl.out_features, n_in, t, Stream(dev))
     if err:
         raise RuntimeError(f"nk_gemvt error {err}")
     return y
 
 
-def dequant_orig(nl) -> torch.Tensor:
+def DequantOrig(nl) -> torch.Tensor:
     """fp16 [out, in] weight in original column order (== weight()), LDS row gather (fast)."""
-    L = lib()
+    l = Lib()
     dev = nl.scale.device
     w = torch.empty((nl.out_features, nl.in_features), dtype=torch.float16, device=dev)
-    f = field_ptrs(nl)
-    r = nl.bits
-    err = _launch(dev, L.nk_dequant_orig, mode_of(nl._seg_fields), f[0], f[1], f[2], f[3], nl.scale.data_ptr(),
+    f = FieldPtrs(nl)
+    r = nl.Bits
+    err = Launch(dev, l.nk_dequant_orig, ModeOf(nl._seg_fields), f[0], f[1], f[2], f[3], nl.scale.data_ptr(),
                   nl.zero.data_ptr(), (2 ** (8 - r) - 1) / 2, nl.inv.data_ptr(), w.data_ptr(),
-                  nl.out_features, nl.in_features, _stream(dev))
+                  nl.out_features, nl.in_features, Stream(dev))
     if err:
         raise RuntimeError(f"nk_dequant_orig error {err}")
     return w
 
 
-def dequant(nl, orig: bool = False) -> torch.Tensor:
+def Dequant(nl, Orig: bool = False) -> torch.Tensor:
     """fp16 [out, in] weight; permuted column order (== weight_perm()) or original order (== weight())."""
-    L = lib()
+    l = Lib()
     dev = nl.scale.device
     w = torch.empty((nl.out_features, nl.in_features), dtype=torch.float16, device=dev)
-    f = field_ptrs(nl)
-    r = nl.bits
-    err = _launch(dev, L.nk_dequant, mode_of(nl._seg_fields), int(orig), f[0], f[1], f[2], f[3], nl.scale.data_ptr(),
+    f = FieldPtrs(nl)
+    r = nl.Bits
+    err = Launch(dev, l.nk_dequant, ModeOf(nl._seg_fields), int(Orig), f[0], f[1], f[2], f[3], nl.scale.data_ptr(),
                        nl.zero.data_ptr(), (2 ** (8 - r) - 1) / 2, nl.perm.data_ptr(), w.data_ptr(),
-                       nl.out_features, nl.in_features, _stream(dev))
+                       nl.out_features, nl.in_features, Stream(dev))
     if err:
         raise RuntimeError(f"nk_dequant error {err}")
     return w
 
 
-# ---------------------------------------------------------------- dispatch (measured on R9700, results/fused_dev)
-GEMV_MAX_T = int(os.environ.get("NESTED_GEMV_MAX_T", "24"))  # T <= this: fused GEMV; above: dequant_orig_k + F.linear
-_GEMV_CFG = [(2, (1, 2, 4)), (4, (2, 4, 4)), (1 << 30, (2, 8, 4))]  # gemv_k (round 1, unused by linear): T <= key -> (R, TT, nwaves)
-_GEMVT_TT = [(2, 2), (12, 4), (1 << 30, 8)]  # gemvt_k, T <= key -> tokens per block (r2/tgemvt_*.json; full grid)
+# Dispatch (measured on R9700, results/fused_dev) // 디스패치 설정 (R9700 측정, results/fused_dev)
+GEMV_MAX_T = int(os.environ.get("NESTED_GEMV_MAX_T", "24"))  # T <= this: fused GEMV; above: dequant_orig_k + F.linear // T <= 이 값이면 융합 GEMV; 초과 시 dequant_orig_k + F.linear
+_GEMV_CFG = [(2, (1, 2, 4)), (4, (2, 4, 4)), (1 << 30, (2, 8, 4))]  # gemv_k (round 1, unused by linear): T <= key -> (R, TT, nwaves) // gemv_k (1라운드, linear 미사용): T <= key -> (R, TT, nwaves)
+_GEMVT_TT = [(2, 2), (12, 4), (1 << 30, 8)]  # gemvt_k, T <= key -> tokens per block (r2/tgemvt_*.json; full grid) // gemvt_k, T <= key -> 블록당 토큰 수 (r2/tgemvt_*.json; 전체 그리드)
 _NBLK: dict[int, int] = {}
-GROUP = os.environ.get("NESTED_GROUP", "1") == "1"  # T = 1 sibling groups (q/k/v, gate/up) in one launch
+GROUP = os.environ.get("NESTED_GROUP", "1") == "1"  # T = 1 sibling groups (q/k/v, gate/up) in one launch // T = 1 형제 그룹(q/k/v, gate/up)을 1회 커널 실행으로 처리
 
 
-def supported(nl, x: torch.Tensor) -> bool:
+def Supported(nl, x: torch.Tensor) -> bool:
     return (
         x.is_cuda
         and x.dtype == torch.float16
@@ -1090,28 +1090,28 @@ def supported(nl, x: torch.Tensor) -> bool:
     )
 
 
-def linear(nl, x: torch.Tensor) -> torch.Tensor:
+def Linear(nl, x: torch.Tensor) -> torch.Tensor:
     """y = x @ W_orig^T for NestedLinear nl, x fp16 [..., in] on nl's device."""
     lead = x.shape[:-1]
     x2 = x.reshape(-1, nl.in_features)
-    T = x2.shape[0]
-    if T == 0:
+    tokens = x2.shape[0]
+    if tokens == 0:
         return x.new_empty(*lead, nl.out_features)
-    if T <= GEMV_MAX_T:
+    if tokens <= GEMV_MAX_T:
         x2 = x2.contiguous()
-        if T == 1:
+        if tokens == 1:
             dev = x2.device
             nb = _NBLK.get(dev.index)
             if nb is None:
                 nb = _NBLK[dev.index] = 4 * torch.cuda.get_device_properties(dev).multi_processor_count
             g = nl.__dict__.get("_nk_group")
-            if g is None:  # single module: 1-member gemv1m (faster than gemv1_k, r2/tpf_843b.log)
+            if g is None:  # Single module: 1-member gemv1m (faster than gemv1_k, r2/tpf_843b.log) // 단일 모듈: 1-멤버 gemv1m (gemv1_k보다 빠름, r2/tpf_843b.log)
                 g = nl.__dict__["_nk_group"] = _Group([nl])
-            y = _group_gemv1(g, nl, x, x2, nb) if GROUP else None
+            y = GroupGemv1(g, nl, x, x2, nb) if GROUP else None
             if y is None:
-                y = gemv1(nl, x2, 1, 0, 8, nb)
+                y = Gemv1(nl, x2, 1, 0, 8, nb)
         else:
-            y = gemvt(nl, x2, next(c for t, c in _GEMVT_TT if T <= t), 8, 0)
+            y = Gemvt(nl, x2, next(c for t, c in _GEMVT_TT if tokens <= t), 8, 0)
     else:
-        y = torch.nn.functional.linear(x2, dequant_orig(nl))  # no x gather: faster and less memory (t8.log)
+        y = torch.nn.functional.linear(x2, DequantOrig(nl))  # No x gather: faster and less memory (t8.log) // x gather 생략: 더 빠르고 메모리 절약 (t8.log)
     return y.view(*lead, nl.out_features)

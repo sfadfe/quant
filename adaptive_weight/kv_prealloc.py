@@ -40,7 +40,7 @@ class _PreallocLayer(CacheLayerMixin):
             (b, h, d) != (self.kb.shape[0], self.kb.shape[1], self.kb.shape[3])
             or key_states.dtype != self.dtype or key_states.device != self.device
         ):
-            # after reset: new shape/dtype/device, reallocate
+            # After reset: new shape/dtype/device, reallocate // 리셋 후: 새 shape/dtype/device로 재할당
             self.kb = self.vb = None
             self.is_initialized = False
         if not self.is_initialized:
@@ -69,7 +69,7 @@ class _PreallocLayer(CacheLayerMixin):
         return -1
 
     def reset(self) -> None:
-        # keep buffers for reuse
+        # Keep buffers for reuse // 재사용을 위해 버퍼 유지
         self.length = 0
         if self.is_initialized:
             self.keys, self.values = self.kb[:, :, :0], self.vb[:, :, :0]

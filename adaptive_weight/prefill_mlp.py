@@ -26,41 +26,41 @@ from transformers.activations import SiLUActivation
 
 import nested_kernels as nk
 
-CHUNK = int(os.environ.get("NESTED_MLP_CHUNK", "1024"))  # max rows per chunk; 0 disables; module global, may be reassigned
+CHUNK = int(os.environ.get("NESTED_MLP_CHUNK", "1024"))  # Max rows per chunk; 0 disables; module global, may be reassigned // 청크당 최대 행 수; 0이면 비활성; 모듈 전역 변수로 재할당 가능
 _SILU = (torch.nn.SiLU, SiLUActivation)
-MARGIN = 32 * 2**20  # bytes; engage only if peak_chunked + MARGIN <= peak_stock
-TILE = 128  # chunk boundaries at multiples of TILE rows
+MARGIN = 32 * 2**20  # Bytes; engage only if peak_chunked + MARGIN <= peak_stock // 바이트 단위; peak_chunked + MARGIN <= peak_stock일 때만 활성화
+TILE = 128  # Chunk boundaries at multiples of TILE rows // 청크 경계를 TILE 행의 배수로 맞춤
 
 
-def bounds(rows: int, n: int) -> list[int]:
+def Bounds(rows: int, n: int) -> list[int]:
     """n + 1 chunk boundaries: multiples of TILE (last = rows), chunk i gets floor((i+1)t/n) - floor(it/n) tiles."""
     t = -(-rows // TILE)
     return [min(rows, (i * t // n) * TILE) for i in range(n + 1)]
 
 
-def peak_stock(mlp, rows: int) -> int:
+def PeakStock(mlp, rows: int) -> int:
     """Bytes the stock forward holds at its peak (beyond x): W = one dequantized weight, I = one [rows, inter]."""
     gate, up, down = mlp.gate_proj, mlp.up_proj, mlp.down_proj
-    es = 2  # fp16 (the fused path requires it)
+    es = 2  # fp16 (the fused path requires it) // fp16 (융합 경로에 필수)
     i_b = rows * gate.out_features * es
-    return max(gate.out_features * gate.in_features * es + i_b,  # gate GEMM
-               2 * i_b + up.out_features * up.in_features * es,  # up GEMM, act(g) alive
-               3 * i_b,  # act(g) * u
-               i_b + down.out_features * down.in_features * es + rows * down.out_features * es)  # down GEMM
+    return max(gate.out_features * gate.in_features * es + i_b,  # gate GEMM // gate GEMM 피크
+               2 * i_b + up.out_features * up.in_features * es,  # up GEMM, act(g) alive // up GEMM, act(g) 유지 상태
+               3 * i_b,  # act(g) * u // act(g) * u 연산
+               i_b + down.out_features * down.in_features * es + rows * down.out_features * es)  # down GEMM // down GEMM 피크
 
 
-def peak_chunked(mlp, rows: int, n: int, silu: bool) -> int:
+def PeakChunked(mlp, rows: int, n: int, Silu: bool) -> int:
     """Bytes chunked() holds at its peak (beyond x): 3 dequantized weights + output + 2 (SiLU) or 3 chunk intermediates."""
     gate, up, down = mlp.gate_proj, mlp.up_proj, mlp.down_proj
     es = 2
     w_b = (gate.out_features * gate.in_features + up.out_features * up.in_features
            + down.out_features * down.in_features) * es
-    b = bounds(rows, n)
+    b = Bounds(rows, n)
     ic_b = max(b[i + 1] - b[i] for i in range(n)) * gate.out_features * es
-    return w_b + rows * down.out_features * es + (2 if silu else 3) * ic_b
+    return w_b + rows * down.out_features * es + (2 if Silu else 3) * ic_b
 
 
-def chunked(mlp, x: torch.Tensor):
+def Chunked(mlp, x: torch.Tensor):
     """Chunked MLP output, or None when the stock forward should run."""
     import nested_linear
 
@@ -68,54 +68,54 @@ def chunked(mlp, x: torch.Tensor):
     if CHUNK <= 0 or not isinstance(gate, nested_linear.NestedLinear):
         return None
     rows = x.numel() // gate.in_features
-    n = -(-rows // CHUNK)  # chunks of near-equal tile counts (all <= CHUNK rounded up to TILE); no small remainder
+    n = -(-rows // CHUNK)  # Chunks of near-equal tile counts (all <= CHUNK rounded up to TILE); no small remainder // 거의 균등한 타일 수의 청크(모두 TILE 올림 기준 CHUNK 이하); 작은 나머지 방지
     silu = type(mlp.act_fn) in _SILU
-    if nested_linear.KERNEL != "fused" or peak_chunked(mlp, rows, n, silu) + MARGIN > peak_stock(mlp, rows):
+    if nested_linear.KERNEL != "fused" or PeakChunked(mlp, rows, n, silu) + MARGIN > PeakStock(mlp, rows):
         return None
-    if (nested_linear._NK or nested_linear.fused_kernels()) is None:
+    if (nested_linear._NK or nested_linear.FusedKernels()) is None:
         return None
     if not (isinstance(up, nested_linear.NestedLinear) and isinstance(down, nested_linear.NestedLinear)):
         return None
-    if not (nk.supported(gate, x) and nk.supported(up, x) and nk.supported(down, x)):
+    if not (nk.Supported(gate, x) and nk.Supported(up, x) and nk.Supported(down, x)):
         return None
     x2 = x.reshape(rows, gate.in_features)
-    wg = nk.dequant_orig(gate)
-    wu = nk.dequant_orig(up)
-    wd = nk.dequant_orig(down)
+    wg = nk.DequantOrig(gate)
+    wu = nk.DequantOrig(up)
+    wd = nk.DequantOrig(down)
     out = x.new_empty(rows, down.out_features)
     wdt = wd.t()
-    b = bounds(rows, n)
+    b = Bounds(rows, n)
     for i in range(n):
         s, e = b[i], b[i + 1]
         xc = x2[s:e]
         g = F.linear(xc, wg)
         u = F.linear(xc, wu)
         if silu:
-            h = F.silu(g, inplace=True)  # in place: same kernel and values as act_fn(g)
+            h = F.silu(g, inplace=True)  # In place: same kernel and values as act_fn(g) // 제자리 연산: act_fn(g)와 동일한 커널 및 값
         else:
             h = mlp.act_fn(g)
         del g
-        h.mul_(u)  # == act_fn(g) * u elementwise
+        h.mul_(u)  # == act_fn(g) * u elementwise // 원소별 act_fn(g) * u
         del u
-        torch.mm(h, wdt, out=out[s:e])  # straight into the row slice (contiguous), no temp + copy
+        torch.mm(h, wdt, out=out[s:e])  # Straight into the row slice (contiguous), no temp + copy // 임시 텐서 및 복사 없이 연속 행 슬라이스에 직접 기록
         del h
     del wg, wu, wd, wdt
     return out.view(*x.shape[:-1], down.out_features)
 
 
-def install(model) -> bool:
+def Install(model) -> bool:
     """Wrap every decoder layer's mlp.forward (instance attribute); False (model untouched) if the kernels cannot load."""
     try:
-        nk.lib()
+        nk.Lib()
     except RuntimeError:
         return False
     for layer in model.model.layers:
         mlp = layer.mlp
         stock = mlp.forward
 
-        def fwd(x, _mlp=mlp, _stock=stock):
-            y = chunked(_mlp, x)
+        def Fwd(x, _mlp=mlp, _stock=stock):
+            y = Chunked(_mlp, x)
             return y if y is not None else _stock(x)
 
-        mlp.forward = fwd
+        mlp.forward = Fwd
     return True

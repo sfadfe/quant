@@ -1,12 +1,18 @@
 /figs/
 /gpuprofile/
+/quantized/
+/data/
+/results/
+/.autopilot/
 **/__pycache__/
 *.pyc
 *.pyo
 adaptive_weight/results/*
 !adaptive_weight/results/layer_rank.json
+!adaptive_weight/results/layer_rank_matgptq843_8to4.json
+!adaptive_weight/results/calib_top.json
+!adaptive_weight/results/m1_rms_alpha.json
 
 .cursor/
-AGENTS.md
 
 md/

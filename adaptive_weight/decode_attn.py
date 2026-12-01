@@ -29,8 +29,8 @@ import torch
 import nested_kernels as nk
 
 NAME = "nested_sdpa"
-ENABLED = os.environ.get("NESTED_ATTN", "fused") == "fused"  # module global; may be reassigned at runtime
-
+ENABLED = os.environ.get("NESTED_ATTN", "fused") == "fused"  # Module global; may be reassigned at runtime // 모듈 전역 변수; 런타임에 재할당될 수 있음
+  
 _SRC = r"""
 #include <hip/hip_runtime.h>
 #include <hip/hip_fp16.h>
@@ -40,9 +40,9 @@ _SRC = r"""
 #define UN 4
 #endif
 
-// block = one token chunk, wave h = KV head h (all heads of a token are adjacent in the arena layout);
-// in a wave, lanes 0-15 take even and 16-31 odd tokens, 8 dims (16 B) per lane. One pass over the chunk
-// with an online softmax (K and V rows of UN token pairs in flight); the two half-waves merge at the end.
+// Block = one token chunk, wave h = KV head h (all heads of a token are adjacent in the arena layout); // 블록 = 토큰 청크 1개, 웨이브 h = KV 헤드 h (토큰의 모든 헤드는 arena 레이아웃에서 인접)
+// in a wave, lanes 0-15 take even and 16-31 odd tokens, 8 dims (16 B) per lane. One pass over the chunk // 웨이브에서 레인 0-15는 짝수 토큰, 16-31은 홀수 토큰을 담당(레인당 8차원, 16 B); 청크를 한 번 순회하며
+// with an online softmax (K and V rows of UN token pairs in flight); the two half-waves merge at the end. // 온라인 softmax 수행(UN개 토큰 쌍의 K/V 행 처리); 끝에서 두 반웨이브를 병합함
 template <int GQ>
 __global__ __launch_bounds__(512) void dattn_split_k(const __half* __restrict__ q, const __half* __restrict__ K,
     const __half* __restrict__ V, long sKt, long sKh, long sVt, long sVh, int L, int C, float qscale,
@@ -108,7 +108,7 @@ __global__ __launch_bounds__(512) void dattn_split_k(const __half* __restrict__ 
 #pragma unroll
       for (int u = 0; u < UN; ++u)
         if (i0 + 2 * u < n) mn = fmaxf(mn, sc[u][g]);
-      const float r = exp2f(m[g] - mn);  // m = -inf on the first batch: r = 0, acc/l are 0 anyway
+      const float r = exp2f(m[g] - mn);  // m = -inf on the first batch: r = 0, acc/l are 0 anyway // 첫 배치에서는 m = -inf이므로 r = 0이고 acc/l도 어차피 0임
       m[g] = mn;
       l[g] *= r;
 #pragma unroll
@@ -123,7 +123,7 @@ __global__ __launch_bounds__(512) void dattn_split_k(const __half* __restrict__ 
       }
     }
   }
-  // merge the even/odd half-waves (lane ^ 16); a half with no tokens has m = -inf, l = acc = 0
+  // Merge the even/odd half-waves (lane ^ 16); a half with no tokens has m = -inf, l = acc = 0 // 짝수/홀수 반웨이브 병합(lane ^ 16); 토큰이 없는 반쪽은 m = -inf, l = acc = 0임
 #pragma unroll
   for (int g = 0; g < GQ; ++g) {
     const float mo = __shfl_xor(m[g], 16);
@@ -156,7 +156,7 @@ __global__ __launch_bounds__(512) void dattn_split_k(const __half* __restrict__ 
 
 __global__ __launch_bounds__(128) void dattn_reduce_k(const float* __restrict__ Op, const float* __restrict__ Mp,
     const float* __restrict__ Lp, int nsplit, int nq, __half* __restrict__ out) {
-  extern __shared__ float w[];  // [nsplit] merge weights, then [nsplit] scratch
+  extern __shared__ float w[];  // [nsplit] merge weights, then [nsplit] scratch // [nsplit] 병합 가중치, 이어서 [nsplit] 스크래치
   __shared__ float stat[2];
   const int qh = blockIdx.x, d = threadIdx.x;
   if (d < 32) {
@@ -210,7 +210,7 @@ _lib = None
 _err: str | None = None
 
 
-def lib():
+def Lib():
     global _lib, _err
     if _lib is not None:
         return _lib
@@ -220,7 +220,7 @@ def lib():
         if _err is not None:
             raise RuntimeError(_err)
         try:
-            flags = ["-O3", "-fPIC", "-shared", "-std=c++17"] + [f"--offload-arch={a}" for a in nk._archs()]
+            flags = ["-O3", "-fPIC", "-shared", "-std=c++17"] + [f"--offload-arch={a}" for a in nk.Archs()]
             key = hashlib.sha256((_SRC + "\0" + nk.HIPCC + "\0" + " ".join(flags)).encode()).hexdigest()[:16]
             d = nk.CACHE / ("dattn_" + key)
             so = d / "libdecode_attn.so"
@@ -235,11 +235,11 @@ def lib():
                     Path(tmp).unlink(missing_ok=True)
                     raise RuntimeError(f"hipcc failed ({cp.returncode}): {' '.join(cmd)}\n{cp.stderr[-4000:]}")
                 os.replace(tmp, so)
-            Lb = ctypes.CDLL(str(so))
+            lb = ctypes.CDLL(str(so))
             vp, i32, i64, f32 = ctypes.c_void_p, ctypes.c_int, ctypes.c_long, ctypes.c_float
-            Lb.da_decode.restype = i32
-            Lb.da_decode.argtypes = [i32, vp, vp, vp, i64, i64, i64, i64, i32, i32, i32, f32, vp, vp, vp, vp, vp]
-            _lib = Lb
+            lb.da_decode.restype = i32
+            lb.da_decode.argtypes = [i32, vp, vp, vp, i64, i64, i64, i64, i32, i32, i32, f32, vp, vp, vp, vp, vp]
+            _lib = lb
         except Exception as e:  # noqa: BLE001
             _err = f"{type(e).__name__}: {e}"
             raise RuntimeError(_err) from e
@@ -250,13 +250,13 @@ CHUNK_SPLITS = int(os.environ.get("NESTED_ATTN_SPLITS", "64"))
 CHUNK_MAX = int(os.environ.get("NESTED_ATTN_CMAX", "1024"))
 
 
-def chunk_for(L: int) -> int:
+def ChunkFor(l: int) -> int:
     """Tokens per block (all KV heads): ~CHUNK_SPLITS blocks, 32..CHUNK_MAX, multiple of 16."""
-    c = (L + CHUNK_SPLITS - 1) // CHUNK_SPLITS
+    c = (l + CHUNK_SPLITS - 1) // CHUNK_SPLITS
     return min(CHUNK_MAX, max(32, (c + 15) // 16 * 16))
 
 
-def supported(query, key, value, attention_mask, kw) -> bool:
+def Supported(query, key, value, attention_mask, kw) -> bool:
     if not ENABLED or attention_mask is not None or kw.get("output_attentions") or kw.get("sliding_window"):
         return False
     b, nq, t, d = query.shape
@@ -275,51 +275,51 @@ def supported(query, key, value, attention_mask, kw) -> bool:
     return key.shape[2] > 0
 
 
-def decode(query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, scaling: float) -> torch.Tensor:
+def Decode(query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, scaling: float) -> torch.Tensor:
     """query [1, nq, 1, 128], key/value [1, nkv, L, 128] (any strides with stride(-1)==1) -> [1, 1, nq, 128]."""
-    Lb = lib()
+    lb = Lib()
     _, nq, _, d = query.shape
-    nkv, L = key.shape[1], key.shape[2]
+    nkv, l = key.shape[1], key.shape[2]
     q = query.contiguous()
-    C = chunk_for(L)
-    ns = (L + C - 1) // C
+    c = ChunkFor(l)
+    ns = (l + c - 1) // c
     dev = query.device
     ws = torch.empty((ns * nq * (d + 2),), dtype=torch.float32, device=dev)
     out = torch.empty((1, 1, nq, d), dtype=torch.float16, device=dev)
-    Op = ws.data_ptr()
-    Mp = Op + ns * nq * d * 4
-    Lp = Mp + ns * nq * 4
-    rc = nk._launch(dev, Lb.da_decode, nq // nkv, q.data_ptr(), key.data_ptr(), value.data_ptr(),
-                    key.stride(2), key.stride(1), value.stride(2), value.stride(1), L, C, nkv,
-                    float(scaling) * math.log2(math.e), Op, Mp, Lp, out.data_ptr(), nk._stream(dev))
+    op = ws.data_ptr()
+    mp = op + ns * nq * d * 4
+    lp = mp + ns * nq * 4
+    rc = nk.Launch(dev, lb.da_decode, nq // nkv, q.data_ptr(), key.data_ptr(), value.data_ptr(),
+                    key.stride(2), key.stride(1), value.stride(2), value.stride(1), l, c, nkv,
+                    float(scaling) * math.log2(math.e), op, mp, lp, out.data_ptr(), nk.Stream(dev))
     if rc:
         raise RuntimeError(f"da_decode failed rc={rc}")
     return out
 
 
-def attention_forward(module, query, key, value, attention_mask, dropout: float = 0.0, scaling=None,
+def AttentionForward(module, query, key, value, attention_mask, dropout: float = 0.0, scaling=None,
                       is_causal=None, **kwargs):
     import nested_linear
 
-    if (nested_linear.KERNEL == "fused" and not dropout and supported(query, key, value, attention_mask, kwargs)):
+    if (nested_linear.KERNEL == "fused" and not dropout and Supported(query, key, value, attention_mask, kwargs)):
         s = scaling if scaling is not None else query.shape[-1] ** -0.5
-        return decode(query, key, value, s), None
+        return Decode(query, key, value, s), None
     from transformers.integrations.sdpa_attention import sdpa_attention_forward
 
     return sdpa_attention_forward(module, query, key, value, attention_mask, dropout=dropout, scaling=scaling,
                                   is_causal=is_causal, **kwargs)
 
 
-def install(model) -> bool:
+def Install(model) -> bool:
     """Register NAME and switch the model to it; returns False (model untouched) if the kernel cannot load."""
     try:
-        lib()
+        Lib()
     except RuntimeError:
         return False
     from transformers import AttentionInterface
     from transformers.masking_utils import AttentionMaskInterface, sdpa_mask
 
-    AttentionInterface.register(NAME, attention_forward)
+    AttentionInterface.register(NAME, AttentionForward)
     AttentionMaskInterface.register(NAME, sdpa_mask)
     try:
         model.set_attn_implementation(NAME)
