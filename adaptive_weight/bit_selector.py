@@ -349,6 +349,32 @@ KV4_PHASE1_EXPAND_TMP_BYTES = 48 * (2 ** 20)
 # Extra prefill slack (alignment + last_hidden clone + real-text KV4 pack variance headroom) // 추가 프리필 여유분 (정렬 + last_hidden 클론 + 실제 텍스트 KV4 패킹 편차 여유)
 PREFILL_HEADROOM_BYTES = 76 * (2 ** 20)
 
+# Attention length buckets shifted away from B1 grid points (8192, 20480) (Decision K1) // B1 격자점(8192, 20480)에서 이동한 Attention 길이 버킷 (결정 K1)
+ATTN_BUCKETS = (("S", 10240), ("M", 22528), ("L", 1 << 30))
+ATTN_BUCKET_CFG = {
+    "bf16": {"S": {"nsplit": 32, "un": 2}, "M": {"nsplit": 64, "un": 2}, "L": {"nsplit": 64, "un": 2}},
+    "kv4":  {"S": {"nsplit": 64, "un": 1}, "M": {"nsplit": 128, "un": 1}, "L": {"nsplit": 256, "un": 1}},
+}
+
+
+def SelectAttnBucket(seq_len: int) -> str:
+    """Return attention length bucket ('S' | 'M' | 'L') for seq_len (Decision K1)."""
+    seq = int(seq_len)
+    for name, max_len in ATTN_BUCKETS:
+        if seq <= max_len:
+            return name
+    return ATTN_BUCKETS[-1][0]
+
+
+def SpannedAttnBuckets(n_in: int, max_new: int) -> list[str]:
+    """Return ordered unique attention buckets covered by decode lengths [n_in + 1, n_in + max(1, max_new)]."""
+    start = int(n_in) + 1
+    end = int(n_in) + max(1, int(max_new))
+    names = [name for name, _ in ATTN_BUCKETS]
+    i0 = names.index(SelectAttnBucket(start))
+    i1 = names.index(SelectAttnBucket(end))
+    return names[i0 : i1 + 1]
+
 
 def LoadUnifiedCalib(ps_dir=F_PS, calib_top_path=F_CALIB_TOP, calib=None) -> dict:
     """Calibration model for the unified Layer+Bit+Channel allocator (Decisions 7-11)."""
@@ -445,6 +471,7 @@ def SelectUnified(budget_gib: float, prompt_tokens: int, max_new_tokens: int, uc
             return dict(
                 feasible=False, budget_gib=b, prompt_tokens=l, max_new_tokens=m, phase=phase,
                 kv=None, m_attn=0, m_mlp=0, m_attn_pre=0, m_mlp_pre=0,
+                attn_bucket=None, spanned_buckets=[],
                 layer_modes=[0] * N_LAYERS, keep_order=order,
                 pred_prefill_gib=n0["prefill"], pred_decode_gib=n0["decode"],
                 pred_peak_gib=max(n0["prefill"], n0["decode"]), terms=n0,
@@ -493,6 +520,8 @@ def SelectUnified(budget_gib: float, prompt_tokens: int, max_new_tokens: int, uc
         m_mlp=m_mlp,
         m_attn_pre=m_attn_pre,
         m_mlp_pre=m_mlp_pre,
+        attn_bucket=SelectAttnBucket(l + 1),
+        spanned_buckets=SpannedAttnBuckets(l, m),
         attn_layers=order[:m_attn],
         mlp_layers=order[:m_mlp],
         layer_modes=layer_modes,

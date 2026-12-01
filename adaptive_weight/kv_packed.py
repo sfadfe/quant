@@ -54,6 +54,17 @@ def Unpack4(p: torch.Tensor) -> torch.Tensor:
     return torch.stack((p & 15, p >> 4), dim=-1).view(p.shape[0], p.shape[1] * 2).long()
 
 
+def Unpack4RopePair(p: torch.Tensor, h: int = 8) -> torch.Tensor:
+    """Unpack RoPE-pair 4-byte-per-dl layout [R, H*64] -> channel-order codes [R, H*128] long."""
+    r = p.shape[0]
+    # [R, H, 16, 4]: bytes 0,1 = low-64 pairs, bytes 2,3 = high-64 pairs
+    v = p.view(r, h, 16, 4)
+    lo = v[..., :2].reshape(r, h, 32)
+    hi = v[..., 2:].reshape(r, h, 32)
+    packed_std = torch.cat((lo, hi), dim=-1).reshape(r, h * 64)
+    return Unpack4(packed_std)
+
+
 @dataclass
 class PackedLayer:
     n: int
@@ -72,6 +83,8 @@ class PackedLayer:
     koff: list[int] = field(default_factory=list)  # Key outlier offset at each chunk start (host metadata) // 각 청크 시작 시점의 키 이상치 오프셋 (호스트 메타데이터)
     nnz: int = 0
     cap: int = 0
+    kc_rope_pair: bool = False
+    kval_is_delta: bool = False
 
     def Nbytes(self) -> dict[str, int]:
         def B(t):
@@ -83,14 +96,57 @@ class PackedLayer:
 
 
 class KVPacker:
-    def __init__(self, q: KVQuantizer, k_out_dtype: torch.dtype = torch.float32, chunk: int = CHUNK) -> None:
+    def __init__(
+        self,
+        q: KVQuantizer,
+        k_out_dtype: torch.dtype = torch.float32,
+        chunk: int = CHUNK,
+        *,
+        use_hip: bool = True,
+        cos_tbl: torch.Tensor | None = None,
+        sin_tbl: torch.Tensor | None = None,
+    ) -> None:
         if q.bits != 4:
             raise ValueError(f"kv_packed: 4-bit specs only, got {q.spec}")
         self.q, self.chunk, self.k_out_dtype = q, chunk, k_out_dtype
         self.c, self.h, self.d = q.dims, q.kv_heads, q.head_dim
-        self.mk = [Mids(lv) for lv in q.k_levels]
-        self.mv = [Mids(lv) for lv in q.v_levels]
+        self.mk = [Mids(lv).contiguous() for lv in q.k_levels]
+        self.mv = [Mids(lv).contiguous() for lv in q.v_levels]
         self.n_vout = int(round(self.c * q.pct / 200.0)) if q.pct > 0 else 0
+        self.use_hip = bool(use_hip)
+        self._cos_tbl = cos_tbl
+        self._sin_tbl = sin_tbl
+        self._hip_mod = None
+        if self.use_hip:
+            try:
+                import kv_pack_hip as _kph
+                _kph.Lib()
+                self._hip_mod = _kph
+            except Exception:
+                self._hip_mod = None
+
+    def _EnsureCosSinTbl(self, n: int, dtype: torch.dtype, dev: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
+        if self._cos_tbl is not None and self._cos_tbl.shape[0] >= n and self._cos_tbl.device == dev and self._cos_tbl.dtype == dtype:
+            return self._cos_tbl, self._sin_tbl
+        cos, sin = self.q.rope.CosSin(0, n, dtype, dev)
+        self._cos_tbl = cos.to(dtype).contiguous()
+        self._sin_tbl = sin.to(dtype).contiguous()
+        return self._cos_tbl, self._sin_tbl
+
+    def _CanUseHip(self, k: torch.Tensor, v_in: torch.Tensor, n: int) -> bool:
+        return (
+            self.use_hip
+            and self._hip_mod is not None
+            and k.is_cuda
+            and k.dtype == torch.float16
+            and v_in.dtype == torch.float16
+            and self.k_out_dtype == torch.float32
+            and self.h == 8
+            and self.d == 128
+            and self.n_vout <= 16
+            and (self.q.pct == 0 or self.q.per_prompt)
+            and (n - 1) <= 65536
+        )
 
     def Budget(self, n: int) -> int | None:
         if not self.q.per_prompt:
@@ -120,9 +176,7 @@ class KVPacker:
             return torch.empty(shape, dtype=dtype, device=dev)
 
         k0 = Alloc((h, d), k.dtype)
-        k0.copy_(k[0, :, 0, :])
         v0 = Alloc((h, d), v_in.dtype)
-        v0.copy_(v_in[0, :, 0, :])
         pl = PackedLayer(n=n, k0=k0, v0=v0,
                          kc=Alloc((r, chunk_sz // 2), torch.uint8),
                          vc=Alloc((r, chunk_sz // 2), torch.uint8),
@@ -133,8 +187,46 @@ class KVPacker:
             pl.vsv = Alloc((r, n_steps), v_in.dtype)
             pl.vsp = Alloc((r, n_steps), torch.int16)
         has_kout = q.pct > 0
-        thr = None
         cap = self.Budget(n)
+
+        # Fast fused HIP Pack path (Decision K8: 0 host syncs, <=17 MiB temp, RoPE-pair kc, FMA-matched dk)
+        if self._CanUseHip(k, v_in, n):
+            if has_kout:
+                pl.kcnt = Alloc((r,), torch.int16)
+                pl.krow_off = Alloc((r,), torch.int32)
+                pl.khead_cnt = Alloc((r, h), torch.uint8)
+                pl.kval = Alloc((cap,), self.k_out_dtype)
+                pl.kcol = Alloc((cap,), torch.int16)
+            pl.cap = int(cap) if (has_kout and cap is not None) else 0
+            pl.kc_rope_pair = True
+            pl.kval_is_delta = bool(has_kout)
+            cos_tbl, sin_tbl = self._EnsureCosSinTbl(n, k.dtype, dev)
+            kph = self._hip_mod
+            if has_kout and r > 0:
+                # Bound candidate buffer <= ~16 MiB (4x budget at 32k; overflow falls back automatically on GPU)
+                max_cand = min(r * chunk_sz, max(int(cap) * 4, 65536))
+                scratch = torch.empty((kph.ScratchBytes(r, max_cand),), dtype=torch.uint8, device=dev)
+            else:
+                max_cand = 0
+                scratch = None
+            kph.PackLayerHip(
+                k=k, v=v_in, cos_tbl=cos_tbl, sin_tbl=sin_tbl,
+                k_lo=q.k_lo[li], k_hi=q.k_hi[li], k_c=q.k_c[li], k_s=q.k_s[li],
+                lvk=q.k_levels[li], mk=self.mk[li], lvv=q.v_levels[li], mv=self.mv[li],
+                k0=pl.k0, v0=pl.v0, kc=pl.kc, vc=pl.vc, vmm=pl.vmm,
+                vsv=pl.vsv, vsp=pl.vsp,
+                kcnt=pl.kcnt, krow_off=pl.krow_off, khead_cnt=pl.khead_cnt,
+                kval=pl.kval, kcol=pl.kcol,
+                scratch=scratch, max_cand=max_cand,
+                n=n, cap=pl.cap, n_vout=self.n_vout,
+                has_kout=has_kout, per_prompt=q.per_prompt,
+            )
+            del scratch
+            return pl
+
+        k0.copy_(k[0, :, 0, :])
+        v0.copy_(v_in[0, :, 0, :])
+        thr = None
         if has_kout:
             pl.kcnt = Alloc((r,), torch.int16)
             pl.krow_off = Alloc((r,), torch.int32)
@@ -232,14 +324,26 @@ class KVPacker:
             e = min(n, a + self.chunk)
             t = e - a
             cos, sin = q.rope.CosSin(a, e, ko.dtype, ko.device)
-            qk = lvk[Unpack4(pl.kc[a - 1 : e - 1])] * s + c
+            kc_slice = pl.kc[a - 1 : e - 1]
+            codes = Unpack4RopePair(kc_slice, h) if pl.kc_rope_pair else Unpack4(kc_slice)
+            qk = lvk[codes] * s + c
             if pl.kcnt is not None:
-                o0, o1 = pl.koff[j], pl.koff[j + 1]
+                if pl.koff:
+                    o0, o1 = pl.koff[j], pl.koff[j + 1]
+                else:
+                    o0 = int(pl.krow_off[a - 1].item())
+                    o1 = int(pl.krow_off[e - 1].item()) if e < n else int((pl.krow_off[n - 2] + pl.kcnt[n - 2]).item())
                 if o1 > o0:
                     rows = torch.repeat_interleave(torch.arange(t, device=ko.device), pl.kcnt[a - 1 : e - 1].long(),
                                                    output_size=o1 - o0)
-                    qk[rows, pl.kcol[o0:o1].long()] = pl.kval[o0:o1].float()
-                    del rows
+                    cols = pl.kcol[o0:o1].long()
+                    if pl.kval_is_delta:
+                        base_f16 = (lvk[codes[rows, cols]].half().double() * s[cols].half().double() + c[cols].half().double()).half().float()
+                        qk[rows, cols] = base_f16 + pl.kval[o0:o1].float()
+                    else:
+                        qk[rows, cols] = pl.kval[o0:o1].float()
+                    del rows, cols
+            del codes
             post = RopeFwd(qk.view(t, h, d), cos, sin).to(ko.dtype)
             ko[0, :, a:e, :].copy_(post.permute(1, 0, 2))
             del qk, post

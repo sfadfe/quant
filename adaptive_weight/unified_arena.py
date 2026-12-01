@@ -27,6 +27,7 @@ import torch
 from transformers.cache_utils import Cache, CacheLayerMixin
 
 from kv_packed import KVPacker, PackedKVCache
+import nested_kernels as nk
 from m1_hip_engine import (
     M1HipGraphDecoder,
     RepackSeg2To22,
@@ -349,34 +350,62 @@ class UnifiedArena:
             off += Align(nb)
         return out
 
-    def RepackAttnInto(self, li: int, host: dict, dst: dict[str, torch.Tensor]) -> None:
+    def RepackAttnInto(
+        self,
+        li: int,
+        host: dict,
+        dst: dict[str, torch.Tensor],
+        stage: torch.Tensor | None = None,
+        *,
+        UseQ4Hi: bool = False,
+    ) -> None:
         pfx = f"model.layers.{li}.self_attn"
-        q_raw = host[(f"{pfx}.q_proj", "seg2_0")].to(self.dev, non_blocking=True)
-        q_hi, _ = RepackSeg2To22(q_raw)
-        dst["q_f3_hi"].copy_(q_hi)
-        del q_raw, q_hi
+        # Reuse staging buffer if provided (<= 24 MiB) + fused HIP repack (0 temp buffers, 1x BW)
+        q_h = host[(f"{pfx}.q_proj", "seg2_0")]
+        q_raw = stage[: q_h.numel()].view(q_h.shape) if (stage is not None and stage.numel() >= q_h.numel()) else torch.empty(q_h.shape, dtype=torch.uint8, device=self.dev)
+        q_raw.copy_(q_h, non_blocking=True)
+        if UseQ4Hi:
+            nk.RepackSeg2To22HiAdjInto(q_raw, dst["q_f3_hi"], self.h, self.h)
+        else:
+            nk.RepackSeg2To22HiInto(q_raw, dst["q_f3_hi"], self.h, self.h)
 
-        o_raw = host[(f"{pfx}.o_proj", "seg2_0")].to(self.dev, non_blocking=True)
-        o_hi, _ = RepackSeg2To22(o_raw)
-        dst["o_f3_hi"].copy_(o_hi)
-        del o_raw, o_hi
+        o_h = host[(f"{pfx}.o_proj", "seg2_0")]
+        o_raw = stage[: o_h.numel()].view(o_h.shape) if (stage is not None and stage.numel() >= o_h.numel()) else torch.empty(o_h.shape, dtype=torch.uint8, device=self.dev)
+        o_raw.copy_(o_h, non_blocking=True)
+        if UseQ4Hi:
+            nk.RepackSeg2To22HiAdjInto(o_raw, dst["o_f3_hi"], self.h, self.h)
+        else:
+            nk.RepackSeg2To22HiInto(o_raw, dst["o_f3_hi"], self.h, self.h)
 
-        dst["k_seg2"].copy_(host[(f"{pfx}.k_proj", "seg2_0")], non_blocking=True)
-        dst["v_seg2"].copy_(host[(f"{pfx}.v_proj", "seg2_0")], non_blocking=True)
+        k_h = host[(f"{pfx}.k_proj", "seg2_0")]
+        v_h = host[(f"{pfx}.v_proj", "seg2_0")]
+        if UseQ4Hi:
+            k_raw = stage[: k_h.numel()].view(k_h.shape) if (stage is not None and stage.numel() >= k_h.numel()) else torch.empty(k_h.shape, dtype=torch.uint8, device=self.dev)
+            k_raw.copy_(k_h, non_blocking=True)
+            nk.RepackSeg2ToNibInto(k_raw, dst["k_seg2"], self.nkv * self.hd, self.h)
+            v_raw = stage[: v_h.numel()].view(v_h.shape) if (stage is not None and stage.numel() >= v_h.numel()) else torch.empty(v_h.shape, dtype=torch.uint8, device=self.dev)
+            v_raw.copy_(v_h, non_blocking=True)
+            nk.RepackSeg2ToNibInto(v_raw, dst["v_seg2"], self.nkv * self.hd, self.h)
+        else:
+            dst["k_seg2"].copy_(k_h, non_blocking=True)
+            dst["v_seg2"].copy_(v_h, non_blocking=True)
 
-    def RepackMlpInto(self, li: int, host: dict, dst: dict[str, torch.Tensor]) -> None:
+    def RepackMlpInto(self, li: int, host: dict, dst: dict[str, torch.Tensor], stage: torch.Tensor | None = None) -> None:
         pfx = f"model.layers.{li}.mlp"
-        g_raw = host[(f"{pfx}.gate_proj", "seg2_0")].to(self.dev, non_blocking=True)
-        dst["gate_f3_nib"].copy_(RepackSeg2ToNib(g_raw))
-        del g_raw
+        g_h = host[(f"{pfx}.gate_proj", "seg2_0")]
+        g_raw = stage[: g_h.numel()].view(g_h.shape) if (stage is not None and stage.numel() >= g_h.numel()) else torch.empty(g_h.shape, dtype=torch.uint8, device=self.dev)
+        g_raw.copy_(g_h, non_blocking=True)
+        nk.RepackSeg2ToNibInto(g_raw, dst["gate_f3_nib"], self.i, self.h)
 
-        u_raw = host[(f"{pfx}.up_proj", "seg2_0")].to(self.dev, non_blocking=True)
-        dst["up_f3_nib"].copy_(RepackSeg2ToNib(u_raw))
-        del u_raw
+        u_h = host[(f"{pfx}.up_proj", "seg2_0")]
+        u_raw = stage[: u_h.numel()].view(u_h.shape) if (stage is not None and stage.numel() >= u_h.numel()) else torch.empty(u_h.shape, dtype=torch.uint8, device=self.dev)
+        u_raw.copy_(u_h, non_blocking=True)
+        nk.RepackSeg2ToNibInto(u_raw, dst["up_f3_nib"], self.i, self.h)
 
-        d_raw = host[(f"{pfx}.down_proj", "seg2_0")].to(self.dev, non_blocking=True)
-        dst["down_f3_col"].copy_(RepackSeg2ToDownCol(d_raw))
-        del d_raw
+        d_h = host[(f"{pfx}.down_proj", "seg2_0")]
+        d_raw = stage[: d_h.numel()].view(d_h.shape) if (stage is not None and stage.numel() >= d_h.numel()) else torch.empty(d_h.shape, dtype=torch.uint8, device=self.dev)
+        d_raw.copy_(d_h, non_blocking=True)
+        nk.RepackSeg2ToDownColInto(d_raw, dst["down_f3_col"], self.h, self.i)
 
     def StaticFloorFor(self, m_attn: int, m_mlp: int) -> int:
         if m_mlp > 0:
@@ -419,20 +448,28 @@ class UnifiedArena:
             if self.kv_scratch_bytes == 0:
                 self.scratch_floor = new_floor
 
-            for li in self.keep_order[:m_attn]:
-                slots = self.SliceSpecs(self.pool, self.attn_offsets[li], self.attn_specs)
-                if li not in self.resident_attn:
-                    self.RepackAttnInto(li, host, slots)
-                    self.resident_attn.add(li)
-                    n_prom_attn += 1
-                engine.BindLayerAux(li, slots, ClearGraphsIfMoved=True)
-            for li in self.keep_order[:m_mlp]:
-                slots = self.SliceSpecs(self.pool, self.mlp_offsets[li], self.mlp_specs)
-                if li not in self.resident_mlp:
-                    self.RepackMlpInto(li, host, slots)
-                    self.resident_mlp.add(li)
-                    n_prom_mlp += 1
-                engine.BindLayerAux(li, slots, ClearGraphsIfMoved=True)
+            need_repack = any(li not in self.resident_attn for li in self.keep_order[:m_attn]) or any(
+                li not in self.resident_mlp for li in self.keep_order[:m_mlp]
+            )
+            stage = torch.empty((self.i * (self.h // 2),), dtype=torch.uint8, device=self.dev) if need_repack else None
+            use_q4hi = bool(getattr(engine, "use_q4hi", False))
+            try:
+                for li in self.keep_order[:m_attn]:
+                    slots = self.SliceSpecs(self.pool, self.attn_offsets[li], self.attn_specs)
+                    if li not in self.resident_attn:
+                        self.RepackAttnInto(li, host, slots, stage=stage, UseQ4Hi=use_q4hi)
+                        self.resident_attn.add(li)
+                        n_prom_attn += 1
+                    engine.BindLayerAux(li, slots, ClearGraphsIfMoved=True)
+                for li in self.keep_order[:m_mlp]:
+                    slots = self.SliceSpecs(self.pool, self.mlp_offsets[li], self.mlp_specs)
+                    if li not in self.resident_mlp:
+                        self.RepackMlpInto(li, host, slots, stage=stage)
+                        self.resident_mlp.add(li)
+                        n_prom_mlp += 1
+                    engine.BindLayerAux(li, slots, ClearGraphsIfMoved=True)
+            finally:
+                del stage
         else:
             # Live mode: resize Attn and MLP contiguous slabs to exact target count // 라이브 모드: Attn 및 MLP 연속 슬랩을 정확한 목표 개수로 크기 조정
             if m_attn != self._live_attn_cap:
@@ -466,23 +503,31 @@ class UnifiedArena:
                 self.resident_mlp &= set(self.keep_order[:keep_n])
                 engine.ClearGraphs()
 
-            for r in range(m_attn):
-                li = self.keep_order[r]
-                slots = self.SliceSpecs(self._live_attn_buf, r * self.attn_slot_bytes, self.attn_specs)
-                if li not in self.resident_attn:
-                    self.RepackAttnInto(li, host, slots)
-                    self.resident_attn.add(li)
-                    n_prom_attn += 1
-                engine.BindLayerAux(li, slots, ClearGraphsIfMoved=True)
+            need_repack = any(self.keep_order[r] not in self.resident_attn for r in range(m_attn)) or any(
+                self.keep_order[r] not in self.resident_mlp for r in range(m_mlp)
+            )
+            stage = torch.empty((self.i * (self.h // 2),), dtype=torch.uint8, device=self.dev) if need_repack else None
+            use_q4hi = bool(getattr(engine, "use_q4hi", False))
+            try:
+                for r in range(m_attn):
+                    li = self.keep_order[r]
+                    slots = self.SliceSpecs(self._live_attn_buf, r * self.attn_slot_bytes, self.attn_specs)
+                    if li not in self.resident_attn:
+                        self.RepackAttnInto(li, host, slots, stage=stage, UseQ4Hi=use_q4hi)
+                        self.resident_attn.add(li)
+                        n_prom_attn += 1
+                    engine.BindLayerAux(li, slots, ClearGraphsIfMoved=True)
 
-            for r in range(m_mlp):
-                li = self.keep_order[r]
-                slots = self.SliceSpecs(self._live_mlp_buf, r * self.mlp_slot_bytes, self.mlp_specs)
-                if li not in self.resident_mlp:
-                    self.RepackMlpInto(li, host, slots)
-                    self.resident_mlp.add(li)
-                    n_prom_mlp += 1
-                engine.BindLayerAux(li, slots, ClearGraphsIfMoved=True)
+                for r in range(m_mlp):
+                    li = self.keep_order[r]
+                    slots = self.SliceSpecs(self._live_mlp_buf, r * self.mlp_slot_bytes, self.mlp_specs)
+                    if li not in self.resident_mlp:
+                        self.RepackMlpInto(li, host, slots, stage=stage)
+                        self.resident_mlp.add(li)
+                        n_prom_mlp += 1
+                    engine.BindLayerAux(li, slots, ClearGraphsIfMoved=True)
+            finally:
+                del stage
 
         self.m_attn = m_attn
         self.m_mlp = m_mlp

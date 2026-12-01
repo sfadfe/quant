@@ -42,6 +42,19 @@ from nested_linear import PackField, UnpackField  # noqa: E402
 
 DEFAULT_ALPHA_PATH = AW / "results" / "m1_rms_alpha.json"
 VALID_MODES = ("option_b", "fixed4", "fixed8")
+ATTN_BUCKET_NSPLIT = {
+    False: {"S": 32, "M": 64, "L": 64},
+    True:  {"S": 64, "M": 128, "L": 256},
+}
+
+
+def SelectAttnBucket(seq_len: int) -> str:
+    """Map sequence length L to attention bucket (Decision K1; boundaries shifted off B1 grid points)."""
+    if seq_len <= 10240:
+        return "S"
+    if seq_len <= 22528:
+        return "M"
+    return "L"
 
 _HIP_SRC = r"""
 #include <hip/hip_runtime.h>
@@ -54,6 +67,15 @@ _HIP_SRC = r"""
 typedef uint32_t v4u __attribute__((ext_vector_type(4)));
 typedef _Float16 h2 __attribute__((ext_vector_type(2)));
 DEVI h2 as_h2(uint32_t u) { return __builtin_bit_cast(h2, u); }
+DEVI h2 h2_fma(h2 a, h2 b, h2 c) {
+  return __builtin_bit_cast(h2, __hfma2(__builtin_bit_cast(__half2, a),
+                                        __builtin_bit_cast(__half2, b),
+                                        __builtin_bit_cast(__half2, c)));
+}
+DEVI _Float16 f16_fma(_Float16 a, _Float16 b, _Float16 c) {
+  return (_Float16)__hfma((__half)a, (__half)b, (__half)c);
+}
+#define M1_LOG2E 1.4426950408889634f
 
 DEVI float wsum(float v) {
 #pragma unroll
@@ -505,35 +527,39 @@ __global__ __launch_bounds__(128) void m1_qk_norm_rope_kvwrite_k(
   dst[d] = __float2half(__half2float(a) + __half2float(bb));
 }
 
-// 4. HIP-Graph-safe GQA Flash-Decoding (reads L = *d_pos + 1, fixed NSPLIT=64) // 4. HIP-Graph 안전 GQA Flash-Decoding (L = *d_pos + 1 읽기, 고정 NSPLIT=64)
+// 4. HIP-Graph-safe GQA Flash-Decoding with per-bucket NSPLIT, h2+fdot2+DPP, zero dead Op writes (Decisions K1, K2, K3)
 #define ATTN_D 128
-#define ATTN_UN 4
+#define ATTN_UN 2
 #define ATTN_NSPLIT 64
 #define ATTN_NSPLIT_KV4 128
 
-template <int GQ>
+DEVI uint32_t as_u32(h2 v) { return __builtin_bit_cast(uint32_t, v); }
+
+// Fast 16-lane half-wave sum reduction using DPP quad_perm for xor 1 & 2 (zero LDS!) + shfl_xor for 4 & 8
+DEVI float hwave_sum_dpp(float v) {
+  v += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, v), 0xB1, 0xF, 0xF, true));
+  v += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, v), 0x4E, 0xF, 0xF, true));
+  v += __shfl_xor(v, 4);
+  v += __shfl_xor(v, 8);
+  return v;
+}
+
+template <int GQ, int NSPLIT>
 __global__ __launch_bounds__(256) void m1_dattn_split_k(
     const __half* __restrict__ q, const __half* __restrict__ K, const __half* __restrict__ V,
     long sKt, long sKh, long sVt, long sVh, const int* __restrict__ d_pos, float qscale,
     float* __restrict__ Op, float* __restrict__ Mp, float* __restrict__ Lp) {
   const int L = (*d_pos) + 1;
-  int C = (L + ATTN_NSPLIT - 1) / ATTN_NSPLIT;
-  C = (C + 15) & ~15;
-  if (C < 32) C = 32;
+  int C = (L + NSPLIT - 1) / NSPLIT;
+  C = (C + 1) & ~1;
+  if (C < 16) C = 16;
   const int s = blockIdx.x, nkv = blockDim.x >> 5, nq = nkv * GQ;
   const int h = threadIdx.x >> 5, lane = threadIdx.x & 31, dl = lane & 15, par = lane >> 4;
   const int t0 = s * C;
   const int n = (t0 < L) ? min(L - t0, C) : 0;
 
   if (n == 0) {
-    if (lane < 16) {
-#pragma unroll
-      for (int g = 0; g < GQ; ++g) {
-        float* o = Op + ((size_t)s * nq + h * GQ + g) * ATTN_D + dl * 8;
-        *(float4*)o = make_float4(0.f, 0.f, 0.f, 0.f);
-        *(float4*)(o + 4) = make_float4(0.f, 0.f, 0.f, 0.f);
-      }
-    }
+    // Decision K2.3: skip dead Op zeroing; reduce_k skips splits >= n_active (and Mp == -INFINITY)
     if (lane == 0) {
 #pragma unroll
       for (int g = 0; g < GQ; ++g) {
@@ -544,13 +570,14 @@ __global__ __launch_bounds__(256) void m1_dattn_split_k(
     return;
   }
 
-  float qr[GQ][8];
+  h2 qr[GQ][4];
 #pragma unroll
   for (int g = 0; g < GQ; ++g) {
-    uint4 raw = *(const uint4*)(q + (size_t)(h * GQ + g) * ATTN_D + dl * 8);
-    const __half* hv = (const __half*)&raw;
-#pragma unroll
-    for (int k = 0; k < 8; ++k) qr[g][k] = __half2float(hv[k]) * qscale;
+    const uint4 raw = *(const uint4*)(q + (size_t)(h * GQ + g) * ATTN_D + dl * 8);
+    qr[g][0] = as_h2(raw.x);
+    qr[g][1] = as_h2(raw.y);
+    qr[g][2] = as_h2(raw.z);
+    qr[g][3] = as_h2(raw.w);
   }
   float m[GQ], l[GQ], acc[GQ][8];
 #pragma unroll
@@ -577,24 +604,18 @@ __global__ __launch_bounds__(256) void m1_dattn_split_k(
     float sc[ATTN_UN][GQ];
 #pragma unroll
     for (int u = 0; u < ATTN_UN; ++u) {
-      const __half* hv = (const __half*)&kr[u];
-      float kf[8];
-#pragma unroll
-      for (int k = 0; k < 8; ++k) kf[k] = __half2float(hv[k]);
+      const h2 k0 = as_h2(kr[u].x), k1 = as_h2(kr[u].y), k2 = as_h2(kr[u].z), k3 = as_h2(kr[u].w);
 #pragma unroll
       for (int g = 0; g < GQ; ++g) {
         float a = 0.f;
-#pragma unroll
-        for (int k = 0; k < 8; ++k) a += qr[g][k] * kf[k];
-        sc[u][g] = a;
+        a = __builtin_amdgcn_fdot2(qr[g][0], k0, a, false);
+        a = __builtin_amdgcn_fdot2(qr[g][1], k1, a, false);
+        a = __builtin_amdgcn_fdot2(qr[g][2], k2, a, false);
+        a = __builtin_amdgcn_fdot2(qr[g][3], k3, a, false);
+        sc[u][g] = hwave_sum_dpp(a) * qscale;
       }
     }
-#pragma unroll
-    for (int off = 8; off > 0; off >>= 1)
-#pragma unroll
-      for (int u = 0; u < ATTN_UN; ++u)
-#pragma unroll
-        for (int g = 0; g < GQ; ++g) sc[u][g] += __shfl_xor(sc[u][g], off);
+    float pw[ATTN_UN][GQ];
 #pragma unroll
     for (int g = 0; g < GQ; ++g) {
       float mn = m[g];
@@ -609,10 +630,25 @@ __global__ __launch_bounds__(256) void m1_dattn_split_k(
 #pragma unroll
       for (int u = 0; u < ATTN_UN; ++u) {
         const float p = i0 + 2 * u < n ? exp2f(sc[u][g] - mn) : 0.f;
+        pw[u][g] = p;
         l[g] += p;
-        const __half* hv = (const __half*)&vr[u];
+      }
+    }
+    // Pair V tokens (0,1) for packed h2 fdot2 accumulation (ATTN_UN=2 keeps VGPR <= 96 for high occupancy!)
+    h2 vp01[8];
+    const uint32_t v0[4] = {vr[0].x, vr[0].y, vr[0].z, vr[0].w};
+    const uint32_t v1[4] = {vr[1].x, vr[1].y, vr[1].z, vr[1].w};
 #pragma unroll
-        for (int k = 0; k < 8; ++k) acc[g][k] += p * __half2float(hv[k]);
+    for (int k = 0; k < 4; ++k) {
+      vp01[2 * k + 0] = as_h2(__builtin_amdgcn_perm(v1[k], v0[k], 0x05040100u));
+      vp01[2 * k + 1] = as_h2(__builtin_amdgcn_perm(v1[k], v0[k], 0x07060302u));
+    }
+#pragma unroll
+    for (int g = 0; g < GQ; ++g) {
+      const h2 p01 = (h2){(_Float16)pw[0][g], (_Float16)pw[1][g]};
+#pragma unroll
+      for (int k = 0; k < 8; ++k) {
+        acc[g][k] = __builtin_amdgcn_fdot2(p01, vp01[k], acc[g][k], false);
       }
     }
   }
@@ -627,7 +663,7 @@ __global__ __launch_bounds__(256) void m1_dattn_split_k(
 #pragma unroll
     for (int k = 0; k < 8; ++k) {
       const float ao = __shfl_xor(acc[g][k], 16);
-      acc[g][k] = acc[g][k] * ra + ao * rb;
+      acc[g][k] = fmaf(acc[g][k], ra, ao * rb);
     }
     m[g] = mm;
   }
@@ -649,11 +685,18 @@ __global__ __launch_bounds__(256) void m1_dattn_split_k(
 template <int NSPLIT>
 __global__ __launch_bounds__(256) void m1_dattn_reduce_k(
     const float* __restrict__ Op, const float* __restrict__ Mp, const float* __restrict__ Lp,
-    int nq, __half* __restrict__ out) {
+    const int* __restrict__ d_pos, int nq, const uint16_t* __restrict__ o_inv, __half* __restrict__ out) {
   // grid = 2 * nq (64 blocks -> 100% of 64 CUs active!), block = 256 (4 split-chunks x 64 dims)
+  // Branchless 4x-unrolled accumulation over [0, n_active) + optional pre-permute write via o_inv (Decision K6.2)
   __shared__ float w[NSPLIT];
   __shared__ float inv_den;
   __shared__ float part_o[4][64];
+  const int L = (*d_pos) + 1;
+  int C = (L + NSPLIT - 1) / NSPLIT;
+  C = (C + 1) & ~1;
+  if (C < 16) C = 16;
+  const int n_active = min(NSPLIT, (L + C - 1) / C);
+
   const int qh = blockIdx.x >> 1;
   const int half_d = blockIdx.x & 1;
   const int tid = threadIdx.x;
@@ -663,13 +706,13 @@ __global__ __launch_bounds__(256) void m1_dattn_reduce_k(
 
   if (tid < 32) {
     float M = -INFINITY;
-    for (int s = tid; s < NSPLIT; s += 32) M = fmaxf(M, Mp[(size_t)s * nq + qh]);
+    for (int s = tid; s < n_active; s += 32) M = fmaxf(M, Mp[(size_t)s * nq + qh]);
 #pragma unroll
     for (int off = 16; off > 0; off >>= 1) M = fmaxf(M, __shfl_xor(M, off));
     float den = 0.f;
-    for (int s = tid; s < NSPLIT; s += 32) {
+    for (int s = tid; s < n_active; s += 32) {
       const float mp = Mp[(size_t)s * nq + qh];
-      const float ws = (mp == -INFINITY) ? 0.f : exp2f(mp - M);
+      const float ws = exp2f(mp - M);
       w[s] = ws;
       den += ws * Lp[(size_t)s * nq + qh];
     }
@@ -679,25 +722,44 @@ __global__ __launch_bounds__(256) void m1_dattn_reduce_k(
   }
   __syncthreads();
 
-  constexpr int SCHUNK = NSPLIT / 4;
-  const int s0 = s_grp * SCHUNK;
-  const int s1 = s0 + SCHUNK;
-  float num = 0.f;
-  for (int s = s0; s < s1; ++s) {
-    const float ws = w[s];
-    if (ws > 0.f) {
-      num = fmaf(ws, Op[((size_t)s * nq + qh) * ATTN_D + d], num);
-    }
+  const int chunk = (n_active + 3) >> 2;
+  const int s0 = s_grp * chunk;
+  const int s1 = min(s0 + chunk, n_active);
+  const size_t stride_s = (size_t)nq * ATTN_D;
+  const float* __restrict__ op_base = Op + ((size_t)qh * ATTN_D + d);
+  float num0 = 0.f, num1 = 0.f;
+  int s = s0;
+  for (; s + 3 < s1; s += 4) {
+    const float o0 = op_base[(size_t)s * stride_s];
+    const float o1 = op_base[(size_t)(s + 1) * stride_s];
+    const float o2 = op_base[(size_t)(s + 2) * stride_s];
+    const float o3 = op_base[(size_t)(s + 3) * stride_s];
+    num0 = fmaf(w[s],     o0, num0);
+    num1 = fmaf(w[s + 1], o1, num1);
+    num0 = fmaf(w[s + 2], o2, num0);
+    num1 = fmaf(w[s + 3], o3, num1);
   }
-  part_o[s_grp][d_loc] = num;
+  for (; s < s1; ++s) {
+    num0 = fmaf(w[s], op_base[(size_t)s * stride_s], num0);
+  }
+  part_o[s_grp][d_loc] = num0 + num1;
   __syncthreads();
   if (tid < 64) {
     const float sum = (part_o[0][tid] + part_o[1][tid]) + (part_o[2][tid] + part_o[3][tid]);
-    out[(size_t)qh * ATTN_D + half_d * 64 + tid] = __float2half(sum * inv_den);
+    const __half hv = __float2half(sum * inv_den);
+    const size_t col = (size_t)qh * ATTN_D + half_d * 64 + tid;
+    if (o_inv != nullptr) {
+      out[o_inv[col]] = hv;
+    } else {
+      out[col] = hv;
+    }
   }
 }
 
-// 4b. Phase 2 Fused KV4 On-the-Fly Flash-Decoding (h2+fdot2, 256-entry Pair LUT, DPP reduction, O(1) parallel K-out delta, 0 inner barriers)
+// 4b. Phase 2 Fused KV4 On-the-Fly Flash-Decoding (Decisions K1, K2, K3)
+//     - RoPE-pair kc layout (0 cross-lane shfl_xor) + h2_fma (v_pk_fma_f16)
+//     - Precomputed FMA-matched dk + LDS-cached q (eliminates global kc/k_s/k_c/q re-reads in HAS_KOUT)
+//     - Per-bucket NSPLIT + zero dead Op writes
 #define ATTN_KV4_UN 2
 
 struct KV4Layer {
@@ -710,8 +772,8 @@ struct KV4Layer {
   const int16_t* vsp;        // [R, S] int16 (value outlier channels, or nullptr)
   const uint8_t* khead_cnt;  // [R, 8] uint8 (per-token per-head key outlier counts, or nullptr)
   const int32_t* krow_off;   // [R] int32 (per-token CSR offsets into kval/kcol, or nullptr)
-  const float* kval;         // [cap] fp32 (pre-RoPE key outlier values, or nullptr)
-  const int16_t* kcol;       // [cap] int16 (sorted per-token key outlier channels, or nullptr)
+  const float* kval;         // [cap] fp32 (precomputed FMA-matched dk or raw pre-RoPE key outlier values)
+  const int16_t* kcol;       // [cap] int16 (key outlier channels)
   const float* k_c;          // [1024] fp32 (per-channel key center)
   const float* k_s;          // [1024] fp32 (per-channel key scale)
   const float* lvk;          // [16] fp32 (key nuq4 levels)
@@ -722,18 +784,8 @@ struct KV4Layer {
   long sOh;                  // ok/ov head stride (max_out * 128)
   int n_prompt;              // number of prompt tokens (>= 1)
   int S_vout;                // value outlier slots per token (10 for nuq4-o1p, 0 for o0)
+  int flags;                 // bit0: kc_rope_pair, bit1: kval_is_delta
 };
-
-DEVI uint32_t as_u32(h2 v) { return __builtin_bit_cast(uint32_t, v); }
-
-// Fast 16-lane half-wave sum reduction using DPP quad_perm for xor 1 & 2 (zero LDS!) + shfl_xor for 4 & 8
-DEVI float hwave_sum_dpp(float v) {
-  v += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, v), 0xB1, 0xF, 0xF, true));
-  v += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, v), 0x4E, 0xF, 0xF, true));
-  v += __shfl_xor(v, 4);
-  v += __shfl_xor(v, 8);
-  return v;
-}
 
 DEVI void set_h2_lane8(h2 (&arr)[4], int kk, _Float16 val) {
   const int idx = kk >> 1;
@@ -744,16 +796,16 @@ DEVI void set_h2_lane8(h2 (&arr)[4], int kk, _Float16 val) {
   else { if (hi) arr[3].y = val; else arr[3].x = val; }
 }
 
-template <int GQ, bool HAS_KOUT, int VOUT_MODE>
-__global__ __launch_bounds__(256) void m1_dattn_kv4_split_k(
+template <int GQ, bool HAS_KOUT, int VOUT_MODE, int NSPLIT, bool FAST_PACK>
+__global__ __launch_bounds__(256, 4) void m1_dattn_kv4_split_k(
     const __half* __restrict__ q, KV4Layer kv,
     const __half* __restrict__ cos_tbl, const __half* __restrict__ sin_tbl,
     const int* __restrict__ d_pos, float qscale,
     float* __restrict__ Op, float* __restrict__ Mp, float* __restrict__ Lp) {
   const int L = (*d_pos) + 1;
-  int C = (L + ATTN_NSPLIT_KV4 - 1) / ATTN_NSPLIT_KV4;
-  C = (C + 15) & ~15;
-  if (C < 32) C = 32;
+  int C = (L + NSPLIT - 1) / NSPLIT;
+  C = (C + 1) & ~1;
+  if (C < 16) C = 16;
   const int s = blockIdx.x, nkv = blockDim.x >> 5, nq = nkv * GQ;
   const int tid = threadIdx.x;
   const int h = tid >> 5, lane = tid & 31, dl = lane & 15, par = lane >> 4;
@@ -762,14 +814,7 @@ __global__ __launch_bounds__(256) void m1_dattn_kv4_split_k(
   const int n = (t0 < L) ? min(L - t0, C) : 0;
 
   if (n == 0) {
-    if (lane < 16) {
-#pragma unroll
-      for (int g = 0; g < GQ; ++g) {
-        float* o = Op + ((size_t)s * nq + h * GQ + g) * ATTN_D + dl * 8;
-        *(float4*)o = make_float4(0.f, 0.f, 0.f, 0.f);
-        *(float4*)(o + 4) = make_float4(0.f, 0.f, 0.f, 0.f);
-      }
-    }
+    // Decision K2.3: skip dead Op zeroing
     if (lane == 0) {
 #pragma unroll
       for (int g = 0; g < GQ; ++g) {
@@ -780,18 +825,25 @@ __global__ __launch_bounds__(256) void m1_dattn_kv4_split_k(
     return;
   }
 
-  // Only 2 KB LDS -> 7x smaller than 14.3 KB, zero 16 KB/block startup copy overhead at L=4k!
   __shared__ h2 s_lvk2[256];       // 1024 B
   __shared__ h2 s_lvv2[256];       // 1024 B
-  __shared__ __half s_lvk1[16];    //   32 B (exact fp16 levels for K-out cancellation)
+  __shared__ __half s_lvk1[16];    //   32 B (only used when !FAST_PACK && HAS_KOUT)
+  __shared__ __half s_q[32][128];  // 8192 B (Decision K2.1: LDS-cached Q for HAS_KOUT)
 
   s_lvk2[tid] = (h2){(_Float16)kv.lvk[tid & 15], (_Float16)kv.lvk[tid >> 4]};
   s_lvv2[tid] = (h2){(_Float16)kv.lvv[tid & 15], (_Float16)kv.lvv[tid >> 4]};
   if constexpr (HAS_KOUT) {
-    if (tid < 16) s_lvk1[tid] = __float2half(kv.lvk[tid]);
+    if constexpr (!FAST_PACK) {
+      if (tid < 16) s_lvk1[tid] = __float2half(kv.lvk[tid]);
+    }
+    // Coalesced load all 32x128 fp16 of q into LDS (256 threads x 16 halves = 4096 halves -> 2 v4u/thread)
+    const v4u* __restrict__ qsrc = reinterpret_cast<const v4u*>(q);
+    v4u* __restrict__ qdst = reinterpret_cast<v4u*>(&s_q[0][0]);
+    qdst[tid] = qsrc[tid];
+    qdst[tid + 256] = qsrc[tid + 256];
   }
 
-  const int k_d0 = ((dl & 7) << 3) + ((dl >> 3) << 2);
+  const int k_d0 = FAST_PACK ? (dl * 4) : (((dl & 7) << 3) + ((dl >> 3) << 2));
   const int h_base = h * ATTN_D;
 
   h2 qr_lo[GQ][2], qr_hi[GQ][2];
@@ -870,185 +922,146 @@ __global__ __launch_bounds__(256) void m1_dattn_kv4_split_k(
   const uint8_t* __restrict__ vc_h = kv.vc + (size_t)h * 64 + dl * 4;
   const uint64_t h_mask = (h == 0) ? 0ULL : ((1ULL << (h * 8)) - 1ULL);
 
-  for (int t_base = p_start; t_base < p_end; t_base += 2 * ATTN_KV4_UN) {
-    uint32_t kc_u[ATTN_KV4_UN], vc_u[ATTN_KV4_UN];
-    __half2 mm_u[ATTN_KV4_UN];
-    uint2 cs_u[ATTN_KV4_UN], sn_u[ATTN_KV4_UN];
-    uint64_t hc8_u[ATTN_KV4_UN];
-    int roff_u[ATTN_KV4_UN];
-    int my_vld[ATTN_KV4_UN];
-    _Float16 my_vsv[ATTN_KV4_UN];
+  // UN=1 hoisted K+V+outlier-meta loads (124-126 VGPRs <= 128 -> higher RDNA4 CU occupancy with NSPLIT=256)
+  for (int t_base = p_start; t_base < p_end; t_base += 2) {
+    const int t = t_base + par;
+    const bool valid = (t < p_end);
+    const int ts = valid ? t : p_start;
+    const size_t ru = (size_t)(ts - 1);
+    const uint32_t kc_w = *(const uint32_t*)(kc_h + ru * kv_stride_c);
+    const uint32_t vw = *(const uint32_t*)(vc_h + ru * kv_stride_c);
+    const uint2 cs_w = *(const uint2*)(cos_tbl + (size_t)ts * ATTN_D + k_d0);
+    const uint2 sn_w = *(const uint2*)(sin_tbl + (size_t)ts * ATTN_D + k_d0);
+    const __half2 mm_w = *reinterpret_cast<const __half2*>(kv.vmm + ru * 2);
 
-#pragma unroll
-    for (int u = 0; u < ATTN_KV4_UN; ++u) {
-      const int t = t_base + 2 * u + par;
-      const int ts = (t < p_end) ? t : p_start;
-      const int r = ts - 1;
-
-      kc_u[u] = *(const uint32_t*)(kc_h + (size_t)r * kv_stride_c);
-      vc_u[u] = *(const uint32_t*)(vc_h + (size_t)r * kv_stride_c);
-      mm_u[u] = *reinterpret_cast<const __half2*>(kv.vmm + (size_t)r * 2);
-      cs_u[u] = *(const uint2*)(cos_tbl + (size_t)ts * ATTN_D + k_d0);
-      sn_u[u] = *(const uint2*)(sin_tbl + (size_t)ts * ATTN_D + k_d0);
-
-      if constexpr (HAS_KOUT) {
-        hc8_u[u] = *(const uint64_t*)(kv.khead_cnt + (size_t)r * 8);
-        roff_u[u] = kv.krow_off[r];
-      }
-      if constexpr (VOUT_MODE == 1) {
-        if (dl < kv.S_vout) {
-          my_vld[u] = (int)kv.vsp[(size_t)r * kv.S_vout + dl] - h_base;
-          my_vsv[u] = (_Float16)kv.vsv[(size_t)r * kv.S_vout + dl];
-        } else {
-          my_vld[u] = -1;
-          my_vsv[u] = (_Float16)0.f;
-        }
-      }
+    int kcnt = 0;
+    int koff = 0;
+    if constexpr (HAS_KOUT) {
+      const uint64_t hc8 = *(const uint64_t*)(kv.khead_cnt + ru * 8);
+      kcnt = (int)((hc8 >> (h * 8)) & 0xFFu);
+      uint64_t lo = hc8 & h_mask;
+      lo = (lo & 0x00FF00FF00FF00FFULL) + ((lo >> 8) & 0x00FF00FF00FF00FFULL);
+      lo = (lo & 0x0000FFFF0000FFFFULL) + ((lo >> 16) & 0x0000FFFF0000FFFFULL);
+      koff = kv.krow_off[ru] + (int)((lo + (lo >> 32)) & 0xFFFFULL);
     }
 
-    float sc[ATTN_KV4_UN][GQ];
+    int vld = -1;
+    float vsv_f = 0.f;
+    if constexpr (VOUT_MODE == 1) {
+      vld = (dl < kv.S_vout) ? ((int)kv.vsp[ru * kv.S_vout + dl] - h_base) : -1;
+      vsv_f = (dl < kv.S_vout) ? __half2float(kv.vsv[ru * kv.S_vout + dl]) : 0.f;
+    }
+
+    h2 qk_lo0, qk_lo1, qk_hi0, qk_hi1;
+    if constexpr (FAST_PACK) {
+      qk_lo0 = h2_fma(s_lvk2[kc_w & 0xFFu],          ks_lo[0], kc_lo[0]);
+      qk_lo1 = h2_fma(s_lvk2[(kc_w >> 8) & 0xFFu],   ks_lo[1], kc_lo[1]);
+      qk_hi0 = h2_fma(s_lvk2[(kc_w >> 16) & 0xFFu],  ks_hi[0], kc_hi[0]);
+      qk_hi1 = h2_fma(s_lvk2[kc_w >> 24],            ks_hi[1], kc_hi[1]);
+    } else {
+      const uint32_t k_peer = __shfl_xor(kc_w, 8);
+      const uint32_t klo = (dl < 8) ? (kc_w & 0xFFFFu) : (k_peer >> 16);
+      const uint32_t khi = (dl < 8) ? (k_peer & 0xFFFFu) : (kc_w >> 16);
+      qk_lo0 = s_lvk2[klo & 0xFFu] * ks_lo[0] + kc_lo[0];
+      qk_lo1 = s_lvk2[klo >> 8]    * ks_lo[1] + kc_lo[1];
+      qk_hi0 = s_lvk2[khi & 0xFFu] * ks_hi[0] + kc_hi[0];
+      qk_hi1 = s_lvk2[khi >> 8]    * ks_hi[1] + kc_hi[1];
+    }
+
+    const h2 c0 = as_h2(cs_w.x), c1 = as_h2(cs_w.y);
+    const h2 s0 = as_h2(sn_w.x), s1 = as_h2(sn_w.y);
+    const h2 kf_lo0 = h2_fma(qk_lo0, c0, -(qk_hi0 * s0));
+    const h2 kf_lo1 = h2_fma(qk_lo1, c1, -(qk_hi1 * s1));
+    const h2 kf_hi0 = h2_fma(qk_hi0, c0,   qk_lo0 * s0);
+    const h2 kf_hi1 = h2_fma(qk_hi1, c1,   qk_lo1 * s1);
+
+    float sc[GQ];
 #pragma unroll
-    for (int u = 0; u < ATTN_KV4_UN; ++u) {
-      const uint32_t k_self = kc_u[u];
-      const uint32_t k_peer = __shfl_xor(k_self, 8);
-      const uint32_t klo = (dl < 8) ? (k_self & 0xFFFFu) : (k_peer >> 16);
-      const uint32_t khi = (dl < 8) ? (k_peer & 0xFFFFu) : (k_self >> 16);
+    for (int g = 0; g < GQ; ++g) {
+      float a = 0.f;
+      a = __builtin_amdgcn_fdot2(qr_lo[g][0], kf_lo0, a, false);
+      a = __builtin_amdgcn_fdot2(qr_lo[g][1], kf_lo1, a, false);
+      a = __builtin_amdgcn_fdot2(qr_hi[g][0], kf_hi0, a, false);
+      a = __builtin_amdgcn_fdot2(qr_hi[g][1], kf_hi1, a, false);
+      sc[g] = a;
+    }
 
-      const h2 qk_lo0 = s_lvk2[klo & 0xFFu] * ks_lo[0] + kc_lo[0];
-      const h2 qk_lo1 = s_lvk2[klo >> 8]    * ks_lo[1] + kc_lo[1];
-      const h2 qk_hi0 = s_lvk2[khi & 0xFFu] * ks_hi[0] + kc_hi[0];
-      const h2 qk_hi1 = s_lvk2[khi >> 8]    * ks_hi[1] + kc_hi[1];
-
-      const h2 c0 = as_h2(cs_u[u].x), c1 = as_h2(cs_u[u].y);
-      const h2 s0 = as_h2(sn_u[u].x), s1 = as_h2(sn_u[u].y);
-      const h2 kf_lo0 = qk_lo0 * c0 - qk_hi0 * s0;
-      const h2 kf_lo1 = qk_lo1 * c1 - qk_hi1 * s1;
-      const h2 kf_hi0 = qk_hi0 * c0 + qk_lo0 * s0;
-      const h2 kf_hi1 = qk_hi1 * c1 + qk_lo1 * s1;
-
-#pragma unroll
-      for (int g = 0; g < GQ; ++g) {
-        float a = 0.f;
-        a = __builtin_amdgcn_fdot2(qr_lo[g][0], kf_lo0, a, false);
-        a = __builtin_amdgcn_fdot2(qr_lo[g][1], kf_lo1, a, false);
-        a = __builtin_amdgcn_fdot2(qr_hi[g][0], kf_hi0, a, false);
-        a = __builtin_amdgcn_fdot2(qr_hi[g][1], kf_hi1, a, false);
-        sc[u][g] = a;
-      }
-
-      if constexpr (HAS_KOUT) {
-        const uint64_t hc8 = hc8_u[u];
-        const int kcnt = (int)((hc8 >> (h * 8)) & 0xFFu);
-        if (kcnt > 0) {
-          uint64_t lo = hc8 & h_mask;
-          lo = (lo & 0x00FF00FF00FF00FFULL) + ((lo >> 8) & 0x00FF00FF00FF00FFULL);
-          lo = (lo & 0x0000FFFF0000FFFFULL) + ((lo >> 16) & 0x0000FFFF0000FFFFULL);
-          const int koff = roff_u[u] + (int)((lo + (lo >> 32)) & 0xFFFFULL);
-          const int t = t_base + 2 * u + par;
-          const int ts = (t < p_end) ? t : p_start;
-          const int r = ts - 1;
-          for (int j = dl; j < kcnt; j += 16) {
-            const int kd = (int)kv.kcol[koff + j] - h_base;
+    if constexpr (HAS_KOUT) {
+      if (kcnt > 0) {
+        for (int j = dl; j < kcnt; j += 16) {
+          const int kd = (int)kv.kcol[koff + j] - h_base;
+          float dk;
+          if constexpr (FAST_PACK) {
+            dk = kv.kval[koff + j];
+          } else {
             const float kv_val = kv.kval[koff + j];
-            const uint8_t b = kv.kc[(size_t)r * kv_stride_c + (size_t)h * 64 + (kd >> 1)];
+            const uint8_t b = kv.kc[ru * kv_stride_c + (size_t)h * 64 + (kd >> 1)];
             const int nib = (kd & 1) ? (b >> 4) : (b & 15);
             const _Float16 k_d16 = (_Float16)s_lvk1[nib] * (_Float16)kv.k_s[h_base + kd] + (_Float16)kv.k_c[h_base + kd];
-            const float dk = kv_val - (float)k_d16;
-            const int d64 = kd & 63;
-            const float cc = __half2float(cos_tbl[(size_t)ts * ATTN_D + d64]);
-            const float ss = __half2float(sin_tbl[(size_t)ts * ATTN_D + d64]);
-            const bool is_hi = (kd >= 64);
+            dk = kv_val - (float)k_d16;
+          }
+          const int d64 = kd & 63;
+          const float cc = __half2float(cos_tbl[(size_t)ts * ATTN_D + d64]);
+          const float ss = __half2float(sin_tbl[(size_t)ts * ATTN_D + d64]);
+          const bool is_hi = (kd >= 64);
 #pragma unroll
-            for (int g = 0; g < GQ; ++g) {
-              const float q_lo = __half2float(q[(size_t)(h * GQ + g) * ATTN_D + d64]);
-              const float q_hi = __half2float(q[(size_t)(h * GQ + g) * ATTN_D + 64 + d64]);
-              const float q_rot = is_hi ? fmaf(q_hi, cc, -q_lo * ss) : fmaf(q_lo, cc, q_hi * ss);
-              sc[u][g] = fmaf(dk, q_rot, sc[u][g]);
-            }
+          for (int g = 0; g < GQ; ++g) {
+            const float q_lo = __half2float(s_q[h * GQ + g][d64]);
+            const float q_hi = __half2float(s_q[h * GQ + g][64 + d64]);
+            const float q_rot = is_hi ? fmaf(q_hi, cc, -q_lo * ss) : fmaf(q_lo, cc, q_hi * ss);
+            sc[g] = fmaf(dk, q_rot, sc[g]);
           }
         }
       }
     }
+#pragma unroll
+    for (int g = 0; g < GQ; ++g) sc[g] = hwave_sum_dpp(sc[g]) * qscale;
 
-#pragma unroll
-    for (int u = 0; u < ATTN_KV4_UN; ++u)
-#pragma unroll
-      for (int g = 0; g < GQ; ++g) sc[u][g] = hwave_sum_dpp(sc[u][g]);
+    const float2 mmf = __half22float2(mm_w);
+    const _Float16 vcn1 = (_Float16)((mmf.x + mmf.y) * 0.5f);
+    const _Float16 vsc1 = (_Float16)(fmaxf((mmf.y - mmf.x) * 0.5f, 1e-6f));
+    const h2 vcn = (h2){vcn1, vcn1}, vsc = (h2){vsc1, vsc1};
+    h2 vh[4];
+    vh[0] = h2_fma(s_lvv2[vw & 0xFFu],         vsc, vcn);
+    vh[1] = h2_fma(s_lvv2[(vw >> 8) & 0xFFu],  vsc, vcn);
+    vh[2] = h2_fma(s_lvv2[(vw >> 16) & 0xFFu], vsc, vcn);
+    vh[3] = h2_fma(s_lvv2[vw >> 24],           vsc, vcn);
 
-    float pw[ATTN_KV4_UN][GQ];
-#pragma unroll
-    for (int g = 0; g < GQ; ++g) {
-      float mn = m[g];
-#pragma unroll
-      for (int u = 0; u < ATTN_KV4_UN; ++u) {
-        sc[u][g] *= qscale;
-        if (t_base + 2 * u + par < p_end) mn = fmaxf(mn, sc[u][g]);
+    if constexpr (VOUT_MODE == 1) {
+      const uint64_t vb_mask = __ballot((unsigned)vld < (unsigned)ATTN_D);
+      uint32_t hm = (uint32_t)((vb_mask >> par_base) & 0xFFFFu);
+      while (hm != 0u) {
+        const int j = __ffs(hm) - 1;
+        hm &= (hm - 1u);
+        const int ld = __shfl(vld, par_base + j);
+        const _Float16 val = (_Float16)__shfl(vsv_f, par_base + j);
+        if ((ld >> 3) == dl) set_h2_lane8(vh, ld & 7, val);
       }
-      const float r_exp = (m[g] == -INFINITY) ? 0.f : exp2f(m[g] - mn);
-      m[g] = mn;
-      l[g] *= r_exp;
-#pragma unroll
-      for (int k = 0; k < 8; ++k) acc[g][k] *= r_exp;
-#pragma unroll
-      for (int u = 0; u < ATTN_KV4_UN; ++u) {
-        const float p = (t_base + 2 * u + par < p_end) ? exp2f(sc[u][g] - mn) : 0.f;
-        pw[u][g] = p;
-        l[g] += p;
-      }
-    }
-
-    h2 vh_arr[ATTN_KV4_UN][4];
-#pragma unroll
-    for (int u = 0; u < ATTN_KV4_UN; ++u) {
-      const uint32_t vw = vc_u[u];
-      const float2 mmf = __half22float2(mm_u[u]);
-      const _Float16 vcn1 = (_Float16)((mmf.x + mmf.y) * 0.5f);
-      const _Float16 vsc1 = (_Float16)(fmaxf((mmf.y - mmf.x) * 0.5f, 1e-6f));
-      const h2 vcn = (h2){vcn1, vcn1}, vsc = (h2){vsc1, vsc1};
-      vh_arr[u][0] = s_lvv2[vw & 0xFFu]         * vsc + vcn;
-      vh_arr[u][1] = s_lvv2[(vw >> 8) & 0xFFu]  * vsc + vcn;
-      vh_arr[u][2] = s_lvv2[(vw >> 16) & 0xFFu] * vsc + vcn;
-      vh_arr[u][3] = s_lvv2[vw >> 24]           * vsc + vcn;
-
-      if constexpr (VOUT_MODE == 1) {
-        const int vld = my_vld[u];
-        const float vsv_f = (float)my_vsv[u];
-        const uint64_t vb_mask = __ballot((unsigned)vld < (unsigned)ATTN_D);
-        uint32_t hm = (uint32_t)((vb_mask >> par_base) & 0xFFFFu);
-        while (hm != 0u) {
-          const int j = __ffs(hm) - 1;
-          hm &= (hm - 1u);
-          const int ld = __shfl(vld, par_base + j);
-          const _Float16 val = (_Float16)__shfl(vsv_f, par_base + j);
-          if ((ld >> 3) == dl) set_h2_lane8(vh_arr[u], ld & 7, val);
-        }
-      } else if constexpr (VOUT_MODE == 2) {
-        const int t = t_base + 2 * u + par;
-        const int r = ((t < p_end) ? t : p_start) - 1;
-        const int16_t* vsp_r = kv.vsp + (size_t)r * kv.S_vout;
-        const __half* vsv_r = kv.vsv + (size_t)r * kv.S_vout;
-        for (int j = 0; j < kv.S_vout; ++j) {
-          const int ld = (int)vsp_r[j] - h_base;
-          if ((unsigned)ld < (unsigned)ATTN_D && (ld >> 3) == dl) {
-            set_h2_lane8(vh_arr[u], ld & 7, (_Float16)vsv_r[j]);
-          }
+    } else if constexpr (VOUT_MODE == 2) {
+      const int16_t* vsp_r = kv.vsp + ru * kv.S_vout;
+      const __half* vsv_r = kv.vsv + ru * kv.S_vout;
+      for (int j = 0; j < kv.S_vout; ++j) {
+        const int ld = (int)vsp_r[j] - h_base;
+        if ((unsigned)ld < (unsigned)ATTN_D && (ld >> 3) == dl) {
+          set_h2_lane8(vh, ld & 7, (_Float16)vsv_r[j]);
         }
       }
     }
 
-    h2 vp[8];
+    if (valid) {
 #pragma unroll
-    for (int k = 0; k < 4; ++k) {
-      const uint32_t a = as_u32(vh_arr[0][k]);
-      const uint32_t b = as_u32(vh_arr[1][k]);
-      vp[2 * k + 0] = as_h2(__builtin_amdgcn_perm(b, a, 0x05040100u));
-      vp[2 * k + 1] = as_h2(__builtin_amdgcn_perm(b, a, 0x07060302u));
-    }
+      for (int g = 0; g < GQ; ++g) {
+        const float mn = fmaxf(m[g], sc[g]);
+        const float r_exp = (m[g] == -INFINITY) ? 0.f : exp2f(m[g] - mn);
+        m[g] = mn;
+        const float p = exp2f(sc[g] - mn);
+        l[g] = l[g] * r_exp + p;
 #pragma unroll
-    for (int g = 0; g < GQ; ++g) {
-      const h2 pg = (h2){(_Float16)pw[0][g], (_Float16)pw[1][g]};
-#pragma unroll
-      for (int k = 0; k < 8; ++k) acc[g][k] = __builtin_amdgcn_fdot2(pg, vp[k], acc[g][k], false);
+        for (int k = 0; k < 4; ++k) {
+          acc[g][2 * k + 0] = fmaf(p, (float)vh[k].x, acc[g][2 * k + 0] * r_exp);
+          acc[g][2 * k + 1] = fmaf(p, (float)vh[k].y, acc[g][2 * k + 1] * r_exp);
+        }
+      }
     }
   }
 
@@ -1285,7 +1298,525 @@ __global__ __launch_bounds__(256) void m1_gu_gemv_k(
   }
 }
 
-// Fused single-block SwiGLU Jacobian L1-mean score + 1-pass bitmask compaction (2 barriers total vs 36!)
+// Decision K4 + K6: Single-buffer contiguous q4_hi GEMV kernels (4b, 6b, 8b) + uint16_t perm16 + LDS s_xraw + norm_w_perm
+// Helper: unpack 4 bytes (8 adjacent 4-bit nibbles) from q4_hi + optional 2b/4b f3 into 2 master 4-byte words (p0, p1)
+DEVI void unpack_q4hi_8(uint32_t qw, uint32_t& p0, uint32_t& p1) {
+  const uint32_t lo_b = (qw & 0x0F0F0F0Fu) << 4;
+  const uint32_t hi_b = (qw & 0xF0F0F0F0u);
+  p0 = __builtin_amdgcn_perm(hi_b, lo_b, 0x05010400u);
+  p1 = __builtin_amdgcn_perm(hi_b, lo_b, 0x07030602u);
+}
+
+DEVI void unpack_q6_8(uint32_t qw, uint32_t u2, uint32_t& p0, uint32_t& p1) {
+  uint32_t lo_b = (qw & 0x0F0F0F0Fu) << 4;
+  uint32_t hi_b = (qw & 0xF0F0F0F0u);
+  lo_b |= ((u2 & 0x0003u) << 2) | ((u2 & 0x0030u) << 6) | ((u2 & 0x0300u) << 10) | ((u2 & 0x3000u) << 14);
+  hi_b |= (u2 & 0x000Cu) | ((u2 & 0x00C0u) << 4) | ((u2 & 0x0C00u) << 8) | ((u2 & 0xC000u) << 12);
+  p0 = __builtin_amdgcn_perm(hi_b, lo_b, 0x05010400u);
+  p1 = __builtin_amdgcn_perm(hi_b, lo_b, 0x07030602u);
+}
+
+DEVI void unpack_q8_8(uint32_t qw, uint32_t fw, uint32_t& p0, uint32_t& p1) {
+  const uint32_t lo_b = ((qw & 0x0F0F0F0Fu) << 4) | (fw & 0x0F0F0F0Fu);
+  const uint32_t hi_b = (qw & 0xF0F0F0F0u) | ((fw >> 4) & 0x0F0F0F0Fu);
+  p0 = __builtin_amdgcn_perm(hi_b, lo_b, 0x05010400u);
+  p1 = __builtin_amdgcn_perm(hi_b, lo_b, 0x07030602u);
+}
+
+struct QKVQ4Set {
+  const uint8_t* q4[3];     // [out, in/2] contiguous adjacent-nibble top-4b
+  const uint8_t* f3[3];     // Q: [out, in/4] adjacent 2b f3_hi; K/V: [out, in/2] adjacent 4b f3_nib
+  const __half* scale[3];
+  const __half* zero[3];
+  __half* y[3];
+  int end[3];
+};
+
+// MODE_QKV: 0 = dynamic via d_lmode (0->all-4b, >=1->Q6/K8/V8), 1 = all-4b, 2 = all-8b
+// Fused RMSNorm + LDS xraw staging + uint16_t perm16 + coalesced norm_w_perm!
+template <int MODE_QKV>
+__global__ __launch_bounds__(256) void m1_qkv_q4hi_k(
+    QKVQ4Set qs, const __half* __restrict__ x_in,
+    const __half* __restrict__ norm_w_perm, float eps, const uint16_t* __restrict__ perm16,
+    const uint8_t* __restrict__ d_lmode, int in) {
+  extern __shared__ uint32_t lds[];
+  uint32_t* xs = lds;                                       // in/2 half2 (8 KiB for H=4096)
+  float* Xs = reinterpret_cast<float*>(lds + (in >> 1));    // G floats (128 B)
+  __half* xraw = reinterpret_cast<__half*>(Xs + (in >> 7)); // in fp16 (8 KiB) for LDS perm gather!
+  const int lane = threadIdx.x & 31;
+  const int wave = threadIdx.x >> 5;
+  const int nw = 8;
+  const int G = in >> 7;        // 32
+  const int row_bytes = in >> 1; // 2048
+  const uint8_t lmode = (MODE_QKV == 0 && d_lmode != nullptr) ? d_lmode[0] : (uint8_t)2;
+
+  // Stage x_in into LDS xraw while computing RMSNorm sum-of-squares! (Decision K6.2)
+  const v4u* __restrict__ xsrc = reinterpret_cast<const v4u*>(x_in);
+  v4u* __restrict__ xrdst = reinterpret_cast<v4u*>(xraw);
+  float ss = 0.f;
+  for (int i = threadIdx.x; i < (in >> 3); i += 256) {
+    const v4u v = xsrc[i];
+    xrdst[i] = v;
+    const __half2* vh = reinterpret_cast<const __half2*>(&v);
+    const float2 f0 = __half22float2(vh[0]);
+    const float2 f1 = __half22float2(vh[1]);
+    const float2 f2 = __half22float2(vh[2]);
+    const float2 f3 = __half22float2(vh[3]);
+    ss = fmaf(f0.x, f0.x, ss); ss = fmaf(f0.y, f0.y, ss);
+    ss = fmaf(f1.x, f1.x, ss); ss = fmaf(f1.y, f1.y, ss);
+    ss = fmaf(f2.x, f2.x, ss); ss = fmaf(f2.y, f2.y, ss);
+    ss = fmaf(f3.x, f3.x, ss); ss = fmaf(f3.y, f3.y, ss);
+  }
+  ss = wsum(ss);
+  __shared__ float s_rms[8];
+  if (lane == 0) s_rms[wave] = ss;
+  __syncthreads();
+  const float tot_ss = ((s_rms[0] + s_rms[1]) + (s_rms[2] + s_rms[3]))
+                     + ((s_rms[4] + s_rms[5]) + (s_rms[6] + s_rms[7]));
+  const float r = rsqrtf(tot_ss * (1.0f / (float)in) + eps);
+
+  // Permute from LDS xraw using coalesced uint16_t perm16 + coalesced norm_w_perm!
+  for (int g = wave; g < G; g += nw) {
+    const int base = g * 128 + lane * 4;
+    const uint2 pv = *reinterpret_cast<const uint2*>(perm16 + base);
+    const uint16_t* p = reinterpret_cast<const uint16_t*>(&pv);
+    const uint2 wv = *reinterpret_cast<const uint2*>(norm_w_perm + base);
+    const __half* wn = reinterpret_cast<const __half*>(&wv);
+    const __half o0 = __float2half(__half2float(wn[0]) * __half2float(__float2half(__half2float(xraw[p[0]]) * r)));
+    const __half o1 = __float2half(__half2float(wn[1]) * __half2float(__float2half(__half2float(xraw[p[1]]) * r)));
+    const __half o2 = __float2half(__half2float(wn[2]) * __half2float(__float2half(__half2float(xraw[p[2]]) * r)));
+    const __half o3 = __float2half(__half2float(wn[3]) * __half2float(__float2half(__half2float(xraw[p[3]]) * r)));
+    xs[(base >> 1) + 0] = __builtin_bit_cast(uint32_t, (h2){(_Float16)o0, (_Float16)o1});
+    xs[(base >> 1) + 1] = __builtin_bit_cast(uint32_t, (h2){(_Float16)o2, (_Float16)o3});
+    const float gs = wsum((__half2float(o0) + __half2float(o1)) + (__half2float(o2) + __half2float(o3)));
+    if (lane == 0) Xs[g] = gs;
+  }
+  __syncthreads();
+
+  const int total = qs.end[2];
+  for (int rr = __builtin_amdgcn_readfirstlane(blockIdx.x * nw + wave); rr < total; rr += gridDim.x * nw) {
+    const int m = rr < qs.end[0] ? 0 : (rr < qs.end[1] ? 1 : 2);
+    const uint8_t* __restrict__ q4 = m == 0 ? qs.q4[0] : (m == 1 ? qs.q4[1] : qs.q4[2]);
+    const uint8_t* __restrict__ f3 = m == 0 ? qs.f3[0] : (m == 1 ? qs.f3[1] : qs.f3[2]);
+    const __half* __restrict__ scale = m == 0 ? qs.scale[0] : (m == 1 ? qs.scale[1] : qs.scale[2]);
+    const __half* __restrict__ zero = m == 0 ? qs.zero[0] : (m == 1 ? qs.zero[1] : qs.zero[2]);
+    __half* __restrict__ y = m == 0 ? qs.y[0] : (m == 1 ? qs.y[1] : qs.y[2]);
+    const size_t o = (size_t)(rr - (m == 0 ? 0 : (m == 1 ? qs.end[0] : qs.end[1])));
+
+    // Coalesced 64B wave load of scale & zero into registers -> broadcast via __shfl (0 static LDS, low VGPR!)
+    const float sc_l = __half2float(scale[o * 32 + lane]);
+    const _Float16 z_l = (_Float16)(1024.0f + __half2float(zero[o * 32 + lane]));
+    const uint32_t zz_l = __builtin_bit_cast(uint32_t, (h2){z_l, z_l});
+
+    const uint8_t* __restrict__ rp = q4 + o * row_bytes;
+    float part = 0.f;
+    float zoff = 0.f;
+    if constexpr (MODE_QKV == 1) zoff = 7.5f;
+    else if constexpr (MODE_QKV == 0) zoff = (lmode == 0) ? 7.5f : ((m == 0) ? 1.5f : 0.f);
+
+#pragma nounroll
+    for (int c = 0; c < 4; ++c) {
+      const int byte_off = (c * 32 + lane) * 16;
+      const int g = (c * 8) + (lane >> 2);
+      const float sc_g = __shfl(sc_l, g);
+      const h2 zz = as_h2(__shfl((int)zz_l, g));
+      const v4u qv = *reinterpret_cast<const v4u*>(rp + byte_off);
+      const uint32_t qw[4] = {qv.x, qv.y, qv.z, qv.w};
+      uint32_t fw[4] = {0, 0, 0, 0};
+      uint16_t f2w[4] = {0, 0, 0, 0};
+      if constexpr (MODE_QKV == 0) {
+        if (lmode != 0) {
+          if (m == 0) {
+            const uint2 f2v = *reinterpret_cast<const uint2*>(f3 + o * (in >> 2) + (byte_off >> 1));
+            f2w[0] = (uint16_t)(f2v.x & 0xFFFFu); f2w[1] = (uint16_t)(f2v.x >> 16);
+            f2w[2] = (uint16_t)(f2v.y & 0xFFFFu); f2w[3] = (uint16_t)(f2v.y >> 16);
+          } else {
+            const v4u fv = *reinterpret_cast<const v4u*>(f3 + o * row_bytes + byte_off);
+            fw[0] = fv.x; fw[1] = fv.y; fw[2] = fv.z; fw[3] = fv.w;
+          }
+        }
+      } else if constexpr (MODE_QKV == 2) {
+        const v4u fv = *reinterpret_cast<const v4u*>(f3 + o * row_bytes + byte_off);
+        fw[0] = fv.x; fw[1] = fv.y; fw[2] = fv.z; fw[3] = fv.w;
+      }
+      const v4u* xq = reinterpret_cast<const v4u*>(xs + byte_off);
+      float acc = 0.f;
+#pragma unroll
+      for (int k = 0; k < 4; ++k) {
+        const v4u xk = xq[k];
+        uint32_t p0, p1;
+        if constexpr (MODE_QKV == 1) {
+          unpack_q4hi_8(qw[k], p0, p1);
+        } else if constexpr (MODE_QKV == 2) {
+          unpack_q8_8(qw[k], fw[k], p0, p1);
+        } else {
+          if (lmode == 0) unpack_q4hi_8(qw[k], p0, p1);
+          else if (m == 0) unpack_q6_8(qw[k], (uint32_t)f2w[k], p0, p1);
+          else unpack_q8_8(qw[k], fw[k], p0, p1);
+        }
+        acc = __builtin_amdgcn_fdot2(as_h2(__builtin_amdgcn_perm(0x64646464u, p0, 0x04010400u)) - zz,
+                                     as_h2(xk.x), acc, false);
+        acc = __builtin_amdgcn_fdot2(as_h2(__builtin_amdgcn_perm(0x64646464u, p0, 0x04030402u)) - zz,
+                                     as_h2(xk.y), acc, false);
+        acc = __builtin_amdgcn_fdot2(as_h2(__builtin_amdgcn_perm(0x64646464u, p1, 0x04010400u)) - zz,
+                                     as_h2(xk.z), acc, false);
+        acc = __builtin_amdgcn_fdot2(as_h2(__builtin_amdgcn_perm(0x64646464u, p1, 0x04030402u)) - zz,
+                                     as_h2(xk.w), acc, false);
+      }
+      part = fmaf(sc_g, acc, part);
+    }
+    if (zoff != 0.f) part = fmaf(sc_l * zoff, Xs[lane], part);
+    part = wsum(part);
+    if (lane == 0) y[o] = __float2half(part);
+  }
+}
+
+// Single-matrix contiguous q4_hi GEMV (BITS=4 down_proj/o_proj, BITS=6 dynamic o_proj, BITS=8 fixed8)
+// Supports G=32 (H=4096, 1 chunk of 32 groups) and G=96 (I=12288, 3 chunks of 32 groups -> 100% coalesced scale/zero!)
+// If Xg == nullptr (e.g. o_proj pre-permuted by m1_dattn_reduce_k!), computes Xs directly from coalesced LDS xs!
+template <int BITS, int N_BLK32>
+__global__ __launch_bounds__(256) void m1_gemv1_q4hi_k(
+    const uint8_t* __restrict__ q4_hi, const uint8_t* __restrict__ f3,
+    const __half* __restrict__ scale, const __half* __restrict__ zero,
+    const __half* __restrict__ xp16, const float* __restrict__ Xg,
+    __half* __restrict__ y, const __half* __restrict__ res,
+    const uint8_t* __restrict__ d_lmode, int out, int in) {
+  extern __shared__ uint32_t lds[];
+  uint32_t* xs = lds;
+  float* Xs = reinterpret_cast<float*>(lds + (in >> 1));
+  const int lane = threadIdx.x & 31;
+  const int wave = threadIdx.x >> 5;
+  const int nw = 8;
+  const int G = in >> 7;
+  const int row_bytes = in >> 1;
+  const uint8_t lmode = (BITS == 6 && d_lmode != nullptr) ? d_lmode[0] : (uint8_t)2;
+
+  {
+    const v4u* src = reinterpret_cast<const v4u*>(xp16);
+    for (int i = threadIdx.x; i < (in >> 3); i += 256) reinterpret_cast<v4u*>(xs)[i] = src[i];
+    if (Xg != nullptr) {
+      for (int g = threadIdx.x; g < G; g += 256) Xs[g] = Xg[g];
+    }
+  }
+  __syncthreads();
+  if (Xg == nullptr) {
+    // Compute group sums directly from coalesced LDS xs (e.g. o_proj after m1_dattn_reduce_k pre-permute!)
+    for (int g = wave; g < G; g += nw) {
+      const uint32_t* p = xs + g * 64;
+      const h2 a = as_h2(p[lane * 2 + 0]);
+      const h2 b = as_h2(p[lane * 2 + 1]);
+      const float gs = wsum(((float)a.x + (float)a.y) + ((float)b.x + (float)b.y));
+      if (lane == 0) Xs[g] = gs;
+    }
+    __syncthreads();
+  }
+
+  const float zoff = (BITS == 4) ? 7.5f : ((BITS == 6) ? ((lmode == 0) ? 7.5f : 1.5f) : 0.f);
+
+  for (int row0 = __builtin_amdgcn_readfirstlane(blockIdx.x * nw + wave); row0 < out; row0 += gridDim.x * nw) {
+    const size_t o = (size_t)row0;
+    const uint8_t* __restrict__ rp = q4_hi + o * row_bytes;
+    float part = 0.f;
+
+#pragma nounroll
+    for (int blk = 0; blk < N_BLK32; ++blk) {
+      const int g0 = blk * 32;
+      const float sc_l = __half2float(scale[o * G + g0 + lane]);
+      const _Float16 z_l = (_Float16)(1024.0f + __half2float(zero[o * G + g0 + lane]));
+      const uint32_t zz_l = __builtin_bit_cast(uint32_t, (h2){z_l, z_l});
+      const int base_byte = blk * 2048;
+
+#pragma nounroll
+      for (int c = 0; c < 4; ++c) {
+        const int byte_off = base_byte + (c * 32 + lane) * 16;
+        const int gloc = (c * 8) + (lane >> 2);
+        const float sc_g = __shfl(sc_l, gloc);
+        const h2 zz = as_h2(__shfl((int)zz_l, gloc));
+        const v4u qv = *reinterpret_cast<const v4u*>(rp + byte_off);
+        const uint32_t qw[4] = {qv.x, qv.y, qv.z, qv.w};
+        uint32_t fw[4] = {0, 0, 0, 0};
+        uint16_t f2w[4] = {0, 0, 0, 0};
+        if constexpr (BITS == 6) {
+          if (lmode != 0) {
+            const uint2 f2v = *reinterpret_cast<const uint2*>(f3 + o * (in >> 2) + (byte_off >> 1));
+            f2w[0] = (uint16_t)(f2v.x & 0xFFFFu); f2w[1] = (uint16_t)(f2v.x >> 16);
+            f2w[2] = (uint16_t)(f2v.y & 0xFFFFu); f2w[3] = (uint16_t)(f2v.y >> 16);
+          }
+        } else if constexpr (BITS == 8) {
+          const v4u fv = *reinterpret_cast<const v4u*>(f3 + o * row_bytes + byte_off);
+          fw[0] = fv.x; fw[1] = fv.y; fw[2] = fv.z; fw[3] = fv.w;
+        }
+        const v4u* xq = reinterpret_cast<const v4u*>(xs + byte_off);
+        float acc = 0.f;
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+          const v4u xk = xq[k];
+          uint32_t p0, p1;
+          if constexpr (BITS == 4) {
+            unpack_q4hi_8(qw[k], p0, p1);
+          } else if constexpr (BITS == 6) {
+            if (lmode == 0) unpack_q4hi_8(qw[k], p0, p1);
+            else unpack_q6_8(qw[k], (uint32_t)f2w[k], p0, p1);
+          } else {
+            unpack_q8_8(qw[k], fw[k], p0, p1);
+          }
+          acc = __builtin_amdgcn_fdot2(as_h2(__builtin_amdgcn_perm(0x64646464u, p0, 0x04010400u)) - zz,
+                                       as_h2(xk.x), acc, false);
+          acc = __builtin_amdgcn_fdot2(as_h2(__builtin_amdgcn_perm(0x64646464u, p0, 0x04030402u)) - zz,
+                                       as_h2(xk.y), acc, false);
+          acc = __builtin_amdgcn_fdot2(as_h2(__builtin_amdgcn_perm(0x64646464u, p1, 0x04010400u)) - zz,
+                                       as_h2(xk.z), acc, false);
+          acc = __builtin_amdgcn_fdot2(as_h2(__builtin_amdgcn_perm(0x64646464u, p1, 0x04030402u)) - zz,
+                                       as_h2(xk.w), acc, false);
+        }
+        part = fmaf(sc_g, acc, part);
+      }
+      if constexpr (BITS != 8) part = fmaf(sc_l * zoff, Xs[g0 + lane], part);
+    }
+
+    part = wsum(part);
+    if (lane == 0) {
+      __half hv = __float2half(part);
+      if (res != nullptr) hv = __float2half(__half2float(hv) + __half2float(res[o]));
+      y[o] = hv;
+    }
+  }
+}
+
+struct GUQ4Set {
+  const uint8_t* q4[2];
+  const uint8_t* f3[2];
+  const __half* scale[2];
+  const __half* zero[2];
+  __half* y[2];
+  int out;
+};
+
+template <int BITS>
+__global__ __launch_bounds__(256) void m1_gu_q4hi_k(
+    GUQ4Set gs, const __half* __restrict__ x_in,
+    const __half* __restrict__ norm_w_perm, float eps, const uint16_t* __restrict__ perm16,
+    __half* __restrict__ xp_out, float* __restrict__ X_out, int in) {
+  extern __shared__ uint32_t lds[];
+  uint32_t* xs = lds;
+  float* Xs = reinterpret_cast<float*>(lds + (in >> 1));
+  __half* xraw = reinterpret_cast<__half*>(Xs + (in >> 7));
+  const int lane = threadIdx.x & 31;
+  const int wave = threadIdx.x >> 5;
+  const int nw = 8;
+  const int G = in >> 7;        // 32
+  const int row_bytes = in >> 1; // 2048
+
+  const v4u* __restrict__ xsrc = reinterpret_cast<const v4u*>(x_in);
+  v4u* __restrict__ xrdst = reinterpret_cast<v4u*>(xraw);
+  float ss = 0.f;
+  for (int i = threadIdx.x; i < (in >> 3); i += 256) {
+    const v4u v = xsrc[i];
+    xrdst[i] = v;
+    const __half2* vh = reinterpret_cast<const __half2*>(&v);
+    const float2 f0 = __half22float2(vh[0]);
+    const float2 f1 = __half22float2(vh[1]);
+    const float2 f2 = __half22float2(vh[2]);
+    const float2 f3 = __half22float2(vh[3]);
+    ss = fmaf(f0.x, f0.x, ss); ss = fmaf(f0.y, f0.y, ss);
+    ss = fmaf(f1.x, f1.x, ss); ss = fmaf(f1.y, f1.y, ss);
+    ss = fmaf(f2.x, f2.x, ss); ss = fmaf(f2.y, f2.y, ss);
+    ss = fmaf(f3.x, f3.x, ss); ss = fmaf(f3.y, f3.y, ss);
+  }
+  ss = wsum(ss);
+  __shared__ float s_rms[8];
+  if (lane == 0) s_rms[wave] = ss;
+  __syncthreads();
+  const float tot_ss = ((s_rms[0] + s_rms[1]) + (s_rms[2] + s_rms[3]))
+                     + ((s_rms[4] + s_rms[5]) + (s_rms[6] + s_rms[7]));
+  const float r = rsqrtf(tot_ss * (1.0f / (float)in) + eps);
+
+  for (int g = wave; g < G; g += nw) {
+    const int base = g * 128 + lane * 4;
+    const uint2 pv = *reinterpret_cast<const uint2*>(perm16 + base);
+    const uint16_t* p = reinterpret_cast<const uint16_t*>(&pv);
+    const uint2 wv = *reinterpret_cast<const uint2*>(norm_w_perm + base);
+    const __half* wn = reinterpret_cast<const __half*>(&wv);
+    const __half o0 = __float2half(__half2float(wn[0]) * __half2float(__float2half(__half2float(xraw[p[0]]) * r)));
+    const __half o1 = __float2half(__half2float(wn[1]) * __half2float(__float2half(__half2float(xraw[p[1]]) * r)));
+    const __half o2 = __float2half(__half2float(wn[2]) * __half2float(__float2half(__half2float(xraw[p[2]]) * r)));
+    const __half o3 = __float2half(__half2float(wn[3]) * __half2float(__float2half(__half2float(xraw[p[3]]) * r)));
+    xs[(base >> 1) + 0] = __builtin_bit_cast(uint32_t, (h2){(_Float16)o0, (_Float16)o1});
+    xs[(base >> 1) + 1] = __builtin_bit_cast(uint32_t, (h2){(_Float16)o2, (_Float16)o3});
+    const float gs_v = wsum((__half2float(o0) + __half2float(o1)) + (__half2float(o2) + __half2float(o3)));
+    if (lane == 0) Xs[g] = gs_v;
+  }
+  __syncthreads();
+  if (blockIdx.x == 0 && xp_out != nullptr) {
+    v4u* dst = reinterpret_cast<v4u*>(xp_out);
+    for (int i = threadIdx.x; i < (in >> 3); i += 256) dst[i] = reinterpret_cast<const v4u*>(xs)[i];
+    if (threadIdx.x < G) X_out[threadIdx.x] = Xs[threadIdx.x];
+  }
+
+  const int total = gs.out * 2;
+  constexpr float zoff = (BITS == 4) ? 7.5f : 0.f;
+
+  for (int rr = __builtin_amdgcn_readfirstlane(blockIdx.x * nw + wave); rr < total; rr += gridDim.x * nw) {
+    const int m = rr >= gs.out ? 1 : 0;
+    const size_t o = (size_t)(m ? (rr - gs.out) : rr);
+    const uint8_t* __restrict__ rp = (m ? gs.q4[1] : gs.q4[0]) + o * row_bytes;
+    const uint8_t* __restrict__ f3 = m ? gs.f3[1] : gs.f3[0];
+    const __half* __restrict__ scale = m ? gs.scale[1] : gs.scale[0];
+    const __half* __restrict__ zero = m ? gs.zero[1] : gs.zero[0];
+    __half* __restrict__ y = m ? gs.y[1] : gs.y[0];
+
+    const float sc_l = __half2float(scale[o * 32 + lane]);
+    const _Float16 z_l = (_Float16)(1024.0f + __half2float(zero[o * 32 + lane]));
+    const uint32_t zz_l = __builtin_bit_cast(uint32_t, (h2){z_l, z_l});
+
+    float part = 0.f;
+#pragma nounroll
+    for (int c = 0; c < 4; ++c) {
+      const int byte_off = (c * 32 + lane) * 16;
+      const int g = (c * 8) + (lane >> 2);
+      const float sc_g = __shfl(sc_l, g);
+      const h2 zz = as_h2(__shfl((int)zz_l, g));
+      const v4u qv = *reinterpret_cast<const v4u*>(rp + byte_off);
+      const uint32_t qw[4] = {qv.x, qv.y, qv.z, qv.w};
+      uint32_t fw[4] = {0, 0, 0, 0};
+      if constexpr (BITS == 8) {
+        const v4u fv = *reinterpret_cast<const v4u*>(f3 + o * row_bytes + byte_off);
+        fw[0] = fv.x; fw[1] = fv.y; fw[2] = fv.z; fw[3] = fv.w;
+      }
+      const v4u* xq = reinterpret_cast<const v4u*>(xs + byte_off);
+      float acc = 0.f;
+#pragma unroll
+      for (int k = 0; k < 4; ++k) {
+        const v4u xk = xq[k];
+        uint32_t p0, p1;
+        if constexpr (BITS == 4) unpack_q4hi_8(qw[k], p0, p1);
+        else unpack_q8_8(qw[k], fw[k], p0, p1);
+        acc = __builtin_amdgcn_fdot2(as_h2(__builtin_amdgcn_perm(0x64646464u, p0, 0x04010400u)) - zz,
+                                     as_h2(xk.x), acc, false);
+        acc = __builtin_amdgcn_fdot2(as_h2(__builtin_amdgcn_perm(0x64646464u, p0, 0x04030402u)) - zz,
+                                     as_h2(xk.y), acc, false);
+        acc = __builtin_amdgcn_fdot2(as_h2(__builtin_amdgcn_perm(0x64646464u, p1, 0x04010400u)) - zz,
+                                     as_h2(xk.z), acc, false);
+        acc = __builtin_amdgcn_fdot2(as_h2(__builtin_amdgcn_perm(0x64646464u, p1, 0x04030402u)) - zz,
+                                     as_h2(xk.w), acc, false);
+      }
+      part = fmaf(sc_g, acc, part);
+    }
+    if constexpr (BITS == 4) part = fmaf(sc_l * zoff, Xs[lane], part);
+    part = wsum(part);
+    if (lane == 0) y[o] = __float2half(part);
+  }
+}
+
+// Decision K6.3: Parallel 24-block SwiGLU Jacobian L1-mean score + compaction (replaces 1-block dim3(1) bottleneck!)
+#define GU_SCORE_BLOCKS 24
+
+__global__ __launch_bounds__(256) void m1_gu_score_p1_k(
+    const __half* __restrict__ g4, const __half* __restrict__ u4, const float* __restrict__ cnorm,
+    float* __restrict__ sg_buf, float* __restrict__ su_buf, float* __restrict__ bsum,
+    int* __restrict__ d_cnt, const uint8_t* __restrict__ d_lmode, int n_int) {
+  const int b = blockIdx.x;
+  const int t = threadIdx.x;
+  if (b == 0 && t < 2) d_cnt[t] = 0;
+  if (d_lmode != nullptr && d_lmode[0] < 2) {
+    if (t == 0) { bsum[b] = 0.f; bsum[GU_SCORE_BLOCKS + b] = 0.f; }
+    return;
+  }
+  const int lane = t & 31;
+  const int wv = t >> 5;
+  const int base = b * 512 + t * 2;
+  float lsg = 0.f, lsu = 0.f;
+  if (base + 1 < n_int) {
+    const float2 gf2 = __half22float2(*reinterpret_cast<const __half2*>(g4 + base));
+    const float2 uf2 = __half22float2(*reinterpret_cast<const __half2*>(u4 + base));
+    const float2 cn2 = *reinterpret_cast<const float2*>(cnorm + base);
+    const float sig0 = 1.0f / (1.0f + exp2f(-gf2.x * M1_LOG2E));
+    const float sig1 = 1.0f / (1.0f + exp2f(-gf2.y * M1_LOG2E));
+    const float sg0 = fabsf(sig0 * (1.0f + gf2.x * (1.0f - sig0))) * fabsf(uf2.x) * cn2.x;
+    const float su0 = fabsf(gf2.x * sig0) * cn2.x;
+    const float sg1 = fabsf(sig1 * (1.0f + gf2.y * (1.0f - sig1))) * fabsf(uf2.y) * cn2.y;
+    const float su1 = fabsf(gf2.y * sig1) * cn2.y;
+    *reinterpret_cast<float2*>(sg_buf + base) = make_float2(sg0, sg1);
+    *reinterpret_cast<float2*>(su_buf + base) = make_float2(su0, su1);
+    lsg = sg0 + sg1;
+    lsu = su0 + su1;
+  }
+  lsg = wsum(lsg);
+  lsu = wsum(lsu);
+  __shared__ float rg[8], ru[8];
+  if (lane == 0) { rg[wv] = lsg; ru[wv] = lsu; }
+  __syncthreads();
+  if (t == 0) {
+    bsum[b] = ((rg[0] + rg[1]) + (rg[2] + rg[3])) + ((rg[4] + rg[5]) + (rg[6] + rg[7]));
+    bsum[GU_SCORE_BLOCKS + b] = ((ru[0] + ru[1]) + (ru[2] + ru[3])) + ((ru[4] + ru[5]) + (ru[6] + ru[7]));
+  }
+}
+
+__global__ __launch_bounds__(256) void m1_gu_compact_p2_k(
+    const float* __restrict__ sg_buf, const float* __restrict__ su_buf, const float* __restrict__ bsum,
+    float alpha_g, float alpha_u, int* __restrict__ idx_g, int* __restrict__ idx_u,
+    int* __restrict__ d_cnt, const uint8_t* __restrict__ d_lmode, int n_int) {
+  if (d_lmode != nullptr && d_lmode[0] < 2) return;
+  const int b = blockIdx.x;
+  const int t = threadIdx.x;
+  const int lane = t & 31;
+  const int wv = t >> 5;
+  __shared__ float s_tg, s_tu;
+  if (wv == 0) {
+    float gsum = (lane < GU_SCORE_BLOCKS) ? bsum[lane] : 0.f;
+    float usum = (lane < GU_SCORE_BLOCKS) ? bsum[GU_SCORE_BLOCKS + lane] : 0.f;
+    gsum = wsum(gsum);
+    usum = wsum(usum);
+    if (lane == 0) {
+      const float inv_n = 1.0f / (float)n_int;
+      s_tg = alpha_g * fmaxf(gsum * inv_n, 1e-12f);
+      s_tu = alpha_u * fmaxf(usum * inv_n, 1e-12f);
+    }
+  }
+  __syncthreads();
+  const float tg = s_tg, tu = s_tu;
+  const int base = b * 512 + t * 2;
+  uint32_t mg = 0u, mu = 0u;
+  if (base + 1 < n_int) {
+    const float2 sg2 = *reinterpret_cast<const float2*>(sg_buf + base);
+    const float2 su2 = *reinterpret_cast<const float2*>(su_buf + base);
+    if (sg2.x >= tg) mg |= 1u;
+    if (sg2.y >= tg) mg |= 2u;
+    if (su2.x >= tu) mu |= 1u;
+    if (su2.y >= tu) mu |= 2u;
+  }
+  const int cg = __popc(mg), cu = __popc(mu);
+  int ig = cg, iu = cu;
+#pragma unroll
+  for (int off = 1; off < 32; off <<= 1) {
+    const int og = __shfl_up(ig, off);
+    const int ou = __shfl_up(iu, off);
+    if (lane >= off) { ig += og; iu += ou; }
+  }
+  __shared__ int wg_off[8], wu_off[8], bg_base, bu_base;
+  if (lane == 31) { wg_off[wv] = ig; wu_off[wv] = iu; }
+  __syncthreads();
+  if (t == 0) {
+    int ag = 0, au = 0;
+#pragma unroll
+    for (int w = 0; w < 8; ++w) {
+      const int cg_w = wg_off[w], cu_w = wu_off[w];
+      wg_off[w] = ag; wu_off[w] = au;
+      ag += cg_w; au += cu_w;
+    }
+    bg_base = (ag > 0) ? atomicAdd(&d_cnt[0], ag) : 0;
+    bu_base = (au > 0) ? atomicAdd(&d_cnt[1], au) : 0;
+  }
+  __syncthreads();
+  int og = bg_base + wg_off[wv] + (ig - cg);
+  if (mg & 1u) idx_g[og++] = base;
+  if (mg & 2u) idx_g[og++] = base + 1;
+  int ou = bu_base + wu_off[wv] + (iu - cu);
+  if (mu & 1u) idx_u[ou++] = base;
+  if (mu & 2u) idx_u[ou++] = base + 1;
+}
+
+// Legacy single-block fallback kept for reference compatibility
 __global__ __launch_bounds__(1024) void m1_gu_score_compact_k(
     const __half* __restrict__ g4, const __half* __restrict__ u4, const float* __restrict__ cnorm,
     float alpha_g, float alpha_u, int* __restrict__ idx_g, int* __restrict__ idx_u,
@@ -1469,24 +2000,21 @@ __global__ __launch_bounds__(256) void m1_gu_refine_k(
   }
 }
 
-// 6. Parallel 96-block SiLU(gate)*up + down_proj prep16 + L1-mean per-group compaction // 6. 병렬 96-블록 SiLU(gate)*up + down_proj prep16 + 그룹별 L1-평균 압축
-//    Pass 6a: grid G=96, block 128 -> xp[jp], X[g], sd_buf[jp], grp_sd_sum[g] (0 atomics!) //    Pass 6a: grid G=96, block 128 -> xp[jp], X[g], sd_buf[jp], grp_sd_sum[g] (원자적 연산 없음)
-//    Pass 6b: grid G=96, block 128 -> reads grp_sd_sum[0..G-1], computes exact thresh, //    Pass 6b: grid G=96, block 128 -> grp_sd_sum[0..G-1] 읽기, 정확한 임계값 계산 후
-//             writes grp_offs[g*128 + pos] and grp_cnt[g] (0 atomics, 100% deterministic!) //             grp_offs[g*128 + pos] 및 grp_cnt[g] 기록 (원자적 연산 없음, 100% 결정론적)
+// 6. Parallel 96-block SiLU(gate)*up + down_proj perm16 prep + zero-sd_buf per-group compaction (Decision K6.1/K6.3)
 __global__ __launch_bounds__(128) void m1_silu_down_score_k(
     const __half* __restrict__ gt, const __half* __restrict__ up,
-    const int64_t* __restrict__ perm, const float* __restrict__ cnorm_perm,
+    const uint16_t* __restrict__ perm16, const float* __restrict__ cnorm_perm,
     __half* __restrict__ xp, float* __restrict__ X,
-    float* __restrict__ sd_buf, float* __restrict__ grp_sd_sum,
+    float* __restrict__ grp_sd_sum,
     const uint8_t* __restrict__ d_lmode) {
   const int g = blockIdx.x;
   const int t = threadIdx.x;
   const int lane = t & 31;
   const int wv = t >> 5;
   const int jp = g * 128 + t;
-  const int64_t p = perm[jp];
+  const int p = (int)perm16[jp];
   const float a = __half2float(gt[p]);
-  const __half s = __float2half(a / (1.0f + expf(-a)));
+  const __half s = __float2half(a / (1.0f + exp2f(-a * M1_LOG2E)));
   const __half h = __float2half(__half2float(s) * __half2float(up[p]));
   xp[jp] = h;
   const float hf = __half2float(h);
@@ -1498,7 +2026,6 @@ __global__ __launch_bounds__(128) void m1_silu_down_score_k(
   float vs = 0.f;
   if (do_ref) {
     const float sd = fabsf(hf) * cnorm_perm[jp];
-    sd_buf[jp] = sd;
     vs = wsum(sd);
   }
   __shared__ float sm_s[4];
@@ -1511,7 +2038,8 @@ __global__ __launch_bounds__(128) void m1_silu_down_score_k(
 }
 
 __global__ __launch_bounds__(128) void m1_down_group_count_k(
-    const float* __restrict__ sd_buf, const float* __restrict__ grp_sd_sum,
+    const __half* __restrict__ xp, const float* __restrict__ cnorm_perm,
+    const float* __restrict__ grp_sd_sum,
     float alpha_d, uint8_t* __restrict__ grp_offs, uint8_t* __restrict__ grp_cnt,
     const uint8_t* __restrict__ d_lmode, int n_int, int G) {
   const int g = blockIdx.x;
@@ -1522,9 +2050,7 @@ __global__ __launch_bounds__(128) void m1_down_group_count_k(
     if (t == 0) grp_cnt[g] = 0;
     return;
   }
-  // All blocks reduce grp_sd_sum[0..G-1] (384B, L1 broadcast) -> exact identical thresh // 모든 블록이 grp_sd_sum[0..G-1](384B, L1 브로드캐스트)을 리덕션해 완전히 동일한 임계값 산출
-  float lsum = 0.f;
-  for (int i = t; i < G; i += 128) lsum += grp_sd_sum[i];
+  float lsum = (t < G) ? grp_sd_sum[t] : 0.f;
   lsum = wsum(lsum);
   __shared__ float sm_tot[4];
   if (lane == 0) sm_tot[wv] = lsum;
@@ -1533,7 +2059,8 @@ __global__ __launch_bounds__(128) void m1_down_group_count_k(
   const float thresh = alpha_d * fmaxf(total_sd / (float)n_int, 1e-12f);
 
   const int jp = g * 128 + t;
-  const bool keep = sd_buf[jp] >= thresh;
+  const float sd = fabsf(__half2float(xp[jp])) * cnorm_perm[jp];
+  const bool keep = sd >= thresh;
   const uint32_t m = (uint32_t)__ballot(keep);
   __shared__ int woff[4];
   if (lane == 0) woff[wv] = __popc(m);
@@ -1553,7 +2080,28 @@ __global__ __launch_bounds__(128) void m1_down_group_count_k(
   }
 }
 
-// 7. down_proj Pass 2: Load-Balanced Split-K=32, 64 blocks x 8 waves = 512 waves (8 waves/CU), ZERO per-group sync, 4x column unroll!
+// Fast SiLU(gate)*up + perm16 prep for demoted MLP layers / fixed4 (no scoring overhead!)
+__global__ __launch_bounds__(128) void m1_silu_prep_u16_k(
+    const __half* __restrict__ gt, const __half* __restrict__ up,
+    const uint16_t* __restrict__ perm16, __half* __restrict__ xp, float* __restrict__ X) {
+  const int g = blockIdx.x;
+  const int t = threadIdx.x;
+  const int lane = t & 31;
+  const int wv = t >> 5;
+  const int jp = g * 128 + t;
+  const int p = (int)perm16[jp];
+  const float a = __half2float(gt[p]);
+  const __half s = __float2half(a / (1.0f + exp2f(-a * M1_LOG2E)));
+  const __half h = __float2half(__half2float(s) * __half2float(up[p]));
+  xp[jp] = h;
+  const float vh = wsum(__half2float(h));
+  __shared__ float sm_h[4];
+  if (lane == 0) sm_h[wv] = vh;
+  __syncthreads();
+  if (t == 0) X[g] = (sm_h[0] + sm_h[1]) + (sm_h[2] + sm_h[3]);
+}
+
+// 7. down_proj Pass 2: Load-Balanced Split-K=32 (64 blocks = 100% of 64 CUs!), single-pass s_pref, vectorized v_perm+fdot2 inner loop!
 #define DOWN_SPLITK 32
 
 __global__ __launch_bounds__(256) void m1_down_col_refine_k(
@@ -1562,22 +2110,24 @@ __global__ __launch_bounds__(256) void m1_down_col_refine_k(
     const uint8_t* __restrict__ grp_cnt, float* __restrict__ partial,
     int* __restrict__ d_n_act, int out, int G_down) {
   const int ntile = blockIdx.x;  // 0..1 (2048 outputs = 1024 bytes/block)
-  const int sk = blockIdx.y;     // 0..31
+  const int sk = blockIdx.y;     // 0..DOWN_SPLITK-1
   const int t = threadIdx.x;
   const int lane = t & 31;
   const int wv = t >> 5;         // 0..7
 
+  // Decision K5.2: single-pass prefix scan (keep pass-1 inc in register!)
   __shared__ int s_pref[129];
   __shared__ int s_wsum[4];
+  int my_gc = 0, my_inc = 0;
   if (t < 128) {
-    const int gc = (t < G_down) ? (int)grp_cnt[t] : 0;
-    int inc = gc;
+    my_gc = (t < G_down) ? (int)grp_cnt[t] : 0;
+    my_inc = my_gc;
 #pragma unroll
     for (int off = 1; off < 32; off <<= 1) {
-      const int ov = __shfl_up(inc, off);
-      if (lane >= off) inc += ov;
+      const int ov = __shfl_up(my_inc, off);
+      if (lane >= off) my_inc += ov;
     }
-    if (lane == 31) s_wsum[wv] = inc;
+    if (lane == 31) s_wsum[wv] = my_inc;
   }
   __syncthreads();
   if (t == 0) {
@@ -1590,14 +2140,7 @@ __global__ __launch_bounds__(256) void m1_down_col_refine_k(
   }
   __syncthreads();
   if (t < G_down) {
-    const int gc = (int)grp_cnt[t];
-    int inc = gc;
-#pragma unroll
-    for (int off = 1; off < 32; off <<= 1) {
-      const int ov = __shfl_up(inc, off);
-      if (lane >= off) inc += ov;
-    }
-    s_pref[t] = (inc - gc) + s_wsum[wv];
+    s_pref[t] = (my_inc - my_gc) + s_wsum[wv];
   }
   __syncthreads();
 
@@ -1614,6 +2157,7 @@ __global__ __launch_bounds__(256) void m1_down_col_refine_k(
 
   float tot0 = 0.f, tot1 = 0.f, tot2 = 0.f, tot3 = 0.f;
   float tot4 = 0.f, tot5 = 0.f, tot6 = 0.f, tot7 = 0.f;
+  const h2 c1024 = (h2){(_Float16)1024.0f, (_Float16)1024.0f};
 
   if (c0 < c1) {
     int lo = 0, hi = G_down;
@@ -1636,30 +2180,34 @@ __global__ __launch_bounds__(256) void m1_down_col_refine_k(
       float a4 = 0.f, a5 = 0.f, a6 = 0.f, a7 = 0.f;
       float sum_x = 0.f;
       int i = 0;
-      for (; i + 3 < loc_cnt; i += 4) {
+      // Decision K5.1: 2-column vectorized v_perm + h2 + fdot2 inner loop!
+      for (; i + 1 < loc_cnt; i += 2) {
         const int j0 = g * 128 + (int)goff[i];
         const int j1 = g * 128 + (int)goff[i + 1];
-        const int j2 = g * 128 + (int)goff[i + 2];
-        const int j3 = g * 128 + (int)goff[i + 3];
-        const float x0 = __half2float(xp_down[j0]);
-        const float x1 = __half2float(xp_down[j1]);
-        const float x2 = __half2float(xp_down[j2]);
-        const float x3 = __half2float(xp_down[j3]);
-        sum_x += (x0 + x1) + (x2 + x3);
+        const _Float16 hx0 = (_Float16)xp_down[j0];
+        const _Float16 hx1 = (_Float16)xp_down[j1];
+        const h2 x01 = (h2){hx0, hx1};
+        sum_x += (float)hx0 + (float)hx1;
         const uint32_t r0 = *reinterpret_cast<const uint32_t*>(f3_col + (size_t)j0 * stride_bytes + byte_off);
         const uint32_t r1 = *reinterpret_cast<const uint32_t*>(f3_col + (size_t)j1 * stride_bytes + byte_off);
-        const uint32_t r2 = *reinterpret_cast<const uint32_t*>(f3_col + (size_t)j2 * stride_bytes + byte_off);
-        const uint32_t r3 = *reinterpret_cast<const uint32_t*>(f3_col + (size_t)j3 * stride_bytes + byte_off);
-        a0 = fmaf(x0, (float)(r0 & 0xFu), a0);        a0 = fmaf(x1, (float)(r1 & 0xFu), a0);        a0 = fmaf(x2, (float)(r2 & 0xFu), a0);        a0 = fmaf(x3, (float)(r3 & 0xFu), a0);
-        a1 = fmaf(x0, (float)((r0 >> 4) & 0xFu), a1); a1 = fmaf(x1, (float)((r1 >> 4) & 0xFu), a1); a1 = fmaf(x2, (float)((r2 >> 4) & 0xFu), a1); a1 = fmaf(x3, (float)((r3 >> 4) & 0xFu), a1);
-        a2 = fmaf(x0, (float)((r0 >> 8) & 0xFu), a2); a2 = fmaf(x1, (float)((r1 >> 8) & 0xFu), a2); a2 = fmaf(x2, (float)((r2 >> 8) & 0xFu), a2); a2 = fmaf(x3, (float)((r3 >> 8) & 0xFu), a2);
-        a3 = fmaf(x0, (float)((r0 >> 12) & 0xFu), a3); a3 = fmaf(x1, (float)((r1 >> 12) & 0xFu), a3); a3 = fmaf(x2, (float)((r2 >> 12) & 0xFu), a3); a3 = fmaf(x3, (float)((r3 >> 12) & 0xFu), a3);
-        a4 = fmaf(x0, (float)((r0 >> 16) & 0xFu), a4); a4 = fmaf(x1, (float)((r1 >> 16) & 0xFu), a4); a4 = fmaf(x2, (float)((r2 >> 16) & 0xFu), a4); a4 = fmaf(x3, (float)((r3 >> 16) & 0xFu), a4);
-        a5 = fmaf(x0, (float)((r0 >> 20) & 0xFu), a5); a5 = fmaf(x1, (float)((r1 >> 20) & 0xFu), a5); a5 = fmaf(x2, (float)((r2 >> 20) & 0xFu), a5); a5 = fmaf(x3, (float)((r3 >> 20) & 0xFu), a5);
-        a6 = fmaf(x0, (float)((r0 >> 24) & 0xFu), a6); a6 = fmaf(x1, (float)((r1 >> 24) & 0xFu), a6); a6 = fmaf(x2, (float)((r2 >> 24) & 0xFu), a6); a6 = fmaf(x3, (float)((r3 >> 24) & 0xFu), a6);
-        a7 = fmaf(x0, (float)((r0 >> 28) & 0xFu), a7); a7 = fmaf(x1, (float)((r1 >> 28) & 0xFu), a7); a7 = fmaf(x2, (float)((r2 >> 28) & 0xFu), a7); a7 = fmaf(x3, (float)((r3 >> 28) & 0xFu), a7);
+        const uint32_t e0 = r0 & 0x0F0F0F0Fu;
+        const uint32_t e1 = r1 & 0x0F0F0F0Fu;
+        const uint32_t o0 = (r0 >> 4) & 0x0F0F0F0Fu;
+        const uint32_t o1 = (r1 >> 4) & 0x0F0F0F0Fu;
+        const uint32_t pe02 = __builtin_amdgcn_perm(e1, e0, 0x05010400u);
+        const uint32_t pe46 = __builtin_amdgcn_perm(e1, e0, 0x07030602u);
+        const uint32_t po13 = __builtin_amdgcn_perm(o1, o0, 0x05010400u);
+        const uint32_t po57 = __builtin_amdgcn_perm(o1, o0, 0x07030602u);
+        a0 = __builtin_amdgcn_fdot2(as_h2(__builtin_amdgcn_perm(0x64646464u, pe02, 0x04010400u)) - c1024, x01, a0, false);
+        a2 = __builtin_amdgcn_fdot2(as_h2(__builtin_amdgcn_perm(0x64646464u, pe02, 0x04030402u)) - c1024, x01, a2, false);
+        a4 = __builtin_amdgcn_fdot2(as_h2(__builtin_amdgcn_perm(0x64646464u, pe46, 0x04010400u)) - c1024, x01, a4, false);
+        a6 = __builtin_amdgcn_fdot2(as_h2(__builtin_amdgcn_perm(0x64646464u, pe46, 0x04030402u)) - c1024, x01, a6, false);
+        a1 = __builtin_amdgcn_fdot2(as_h2(__builtin_amdgcn_perm(0x64646464u, po13, 0x04010400u)) - c1024, x01, a1, false);
+        a3 = __builtin_amdgcn_fdot2(as_h2(__builtin_amdgcn_perm(0x64646464u, po13, 0x04030402u)) - c1024, x01, a3, false);
+        a5 = __builtin_amdgcn_fdot2(as_h2(__builtin_amdgcn_perm(0x64646464u, po57, 0x04010400u)) - c1024, x01, a5, false);
+        a7 = __builtin_amdgcn_fdot2(as_h2(__builtin_amdgcn_perm(0x64646464u, po57, 0x04030402u)) - c1024, x01, a7, false);
       }
-      for (; i < loc_cnt; ++i) {
+      if (i < loc_cnt) {
         const int j0 = g * 128 + (int)goff[i];
         const float x0 = __half2float(xp_down[j0]);
         sum_x += x0;
@@ -1696,8 +2244,7 @@ __global__ __launch_bounds__(256) void m1_down_col_refine_k(
   *reinterpret_cast<float4*>(dst + 4) = make_float4(tot4, tot5, tot6, tot7);
 }
 
-// Deterministic reduction of Split-K=32 partials + y4 + residual h1 -> x_out
-// grid (out / 64) = 64 blocks (100% of 64 CUs active!), block 64.
+// Deterministic reduction of Split-K=16 partials + y4 + residual h1 -> x_out
 __global__ __launch_bounds__(64) void m1_down_epilogue_k(
     const float* __restrict__ partial, const int* __restrict__ d_n_act,
     const __half* __restrict__ y4, const __half* __restrict__ h1,
@@ -1745,7 +2292,8 @@ __global__ __launch_bounds__(128) void m1_final_norm_k(
 //    scale, zero: [V, 32] fp16 // 스케일·제로점 텐서: [V, 32] fp16
 //    Stage 1: 128 persistent blocks x 8 waves (256 threads). //    Stage 1: 128 영속 블록 x 8 웨이브 (256 스레드)
 //      Each wave maintains its top-4 (val, idx); at block end reduces 8x4 -> block top-4 -> 512 cands! //      각 웨이브가 상위 4개 (val, idx) 유지; 블록 끝에서 8x4 -> 블록 상위 4개 -> 512개 후보로 리덕션
-#define LM_STAGE1_BLOCKS 128
+// Decision K7: 256 Stage-1 blocks x top-4 = 1024 candidates (strict superset of old 512, 2x CU parallelism) + coalesced 64B scale/zero!
+#define LM_STAGE1_BLOCKS 256
 #define LM_TOPK_PER_BLK 4
 
 DEVI void insert_top4(float (&bv)[4], int (&bi)[4], float v, int idx) {
@@ -1772,16 +2320,16 @@ __global__ __launch_bounds__(256) void m1_lm_stage1_4b_k(
     const __half* __restrict__ x, const float* __restrict__ Xg,
     int* __restrict__ cand_idx, float* __restrict__ cand_z4, int V, int H) {
   extern __shared__ uint32_t lds[];
-  uint32_t* xs = lds;                                    // H/2 = 2048 half2 (8 KB) // H/2 = 2048개의 half2 (8 KB)
-  float* Xs = reinterpret_cast<float*>(lds + (H >> 1));  // G = 32 floats // G = 32개의 float
-  __shared__ float blk_v[32];  // 8 waves * 4 // 8 웨이브 * 4
+  uint32_t* xs = lds;                                    // H/2 = 2048 half2 (8 KB)
+  float* Xs = reinterpret_cast<float*>(lds + (H >> 1));  // G = 32 floats
+  __shared__ float blk_v[32];  // 8 waves * 4
   __shared__ int blk_i[32];
 
   const int lane = threadIdx.x & 31;
   const int wave = threadIdx.x >> 5;
   const int nw = 8;
-  const int G = H >> 7;         // 32 // 그룹 수 G = 32
-  const int row_bytes = H >> 1; // 2048 // 행당 바이트 수 = 2048
+  const int G = H >> 7;         // 32
+  const int row_bytes = H >> 1; // 2048
   {
     const v4u* src = reinterpret_cast<const v4u*>(x);
     for (int i = threadIdx.x; i < (H >> 3); i += 256) reinterpret_cast<v4u*>(xs)[i] = src[i];
@@ -1796,50 +2344,39 @@ __global__ __launch_bounds__(256) void m1_lm_stage1_4b_k(
     const uint8_t* rp = q4_hi + (size_t)row * row_bytes;
     const __half* sp = scale + (size_t)row * G;
     const __half* zp = zero + (size_t)row * G;
+    // Decision K7: single coalesced 64B wave read of scale & zero -> __shfl broadcast (0 static LDS, low VGPR!)
+    const float sc_l = __half2float(sp[lane]);
+    const _Float16 z_l = (_Float16)(1024.0f + __half2float(zp[lane]));
+    const uint32_t zz_l = __builtin_bit_cast(uint32_t, (h2){z_l, z_l});
     float part = 0.f;
 
-    // 4 iterations of 512 bytes (32 lanes x 16 bytes = 512 B/iter = 8 groups/iter) // 512바이트씩 4회 반복 (32 레인 x 16바이트 = 반복당 512 B = 반복당 8그룹)
-    // Each 16 bytes = 32 nibbles = 32 columns; 4 consecutive lanes share 1 group (64 B = 128 cols) // 16바이트당 32니블 = 32열; 연속 4개 레인이 1개 그룹(64 B = 128열) 공유
-#pragma unroll
+#pragma nounroll
     for (int c = 0; c < 4; ++c) {
       const int byte_off = (c * 32 + lane) * 16;
       const int g = (c * 8) + (lane >> 2);
-      const float s = __half2float(sp[g]);
-      const _Float16 z = (_Float16)(1024.0f + __half2float(zp[g]));
-      const h2 zz = (h2){z, z};
+      const float sc_g = __shfl(sc_l, g);
+      const h2 zz = as_h2(__shfl((int)zz_l, g));
       const v4u qv = *reinterpret_cast<const v4u*>(rp + byte_off);
       const uint32_t qw[4] = {qv.x, qv.y, qv.z, qv.w};
-      const v4u* xq = reinterpret_cast<const v4u*>(xs + byte_off);  // byte_off * 2 cols = byte_off half2! // byte_off * 2열 = byte_off개 half2 오프셋
-      const v4u x0 = xq[0], x1 = xq[1], x2 = xq[2], x3 = xq[3];
-      const uint32_t xv[16] = {
-          x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w,
-          x2.x, x2.y, x2.z, x2.w, x3.x, x3.y, x3.z, x3.w};
+      const v4u* xq = reinterpret_cast<const v4u*>(xs + byte_off);
       float acc = 0.f;
 #pragma unroll
       for (int k = 0; k < 4; ++k) {
-        const uint32_t w = qw[k];
-        // w holds 4 bytes = 8 adjacent nibbles: byte m has (col 2m in low nibble, col 2m+1 in high nibble) // w는 4바이트 = 인접 8니블: 바이트 m에 (하위 니블 열 2m, 상위 니블 열 2m+1) 저장
-        // Build two 4-byte words where bytes are q4_hi << 4: // 바이트가 q4_hi << 4인 두 개의 4바이트 워드 구성:
-        // even cols (0,2,4,6) in lo_w, odd cols (1,3,5,7) in hi_w -> interleave via v_perm! // 짝수 열(0,2,4,6)은 lo_w, 홀수 열(1,3,5,7)은 hi_w에 담아 v_perm으로 인터리브
-        const uint32_t lo_b = (w & 0x0F0F0F0Fu) << 4;  // bytes: [q0<<4, q2<<4, q4<<4, q6<<4] // 바이트: [q0<<4, q2<<4, q4<<4, q6<<4]
-        const uint32_t hi_b = (w & 0xF0F0F0F0u);       // bytes: [q1<<4, q3<<4, q5<<4, q7<<4] // 바이트: [q1<<4, q3<<4, q5<<4, q7<<4]
-        // pair (q0, q1): byte 0 of lo_b, byte 0 of hi_b -> perm(hi_b, lo_b, ...) // (q0, q1) 쌍: lo_b 바이트 0, hi_b 바이트 0 -> perm(hi_b, lo_b, ...)
-        // Actually pack 2 pairs into 4 bytes: p0123 = [q0, q1, q2, q3] // 실제로 2쌍을 4바이트로 패킹: p0123 = [q0, q1, q2, q3]
-        const uint32_t p0 = __builtin_amdgcn_perm(hi_b, lo_b, 0x05010400u);
-        const uint32_t p1 = __builtin_amdgcn_perm(hi_b, lo_b, 0x07030602u);
+        const v4u xk = xq[k];
+        uint32_t p0, p1;
+        unpack_q4hi_8(qw[k], p0, p1);
         acc = __builtin_amdgcn_fdot2(as_h2(__builtin_amdgcn_perm(0x64646464u, p0, 0x04010400u)) - zz,
-                                     as_h2(xv[4 * k + 0]), acc, false);
+                                     as_h2(xk.x), acc, false);
         acc = __builtin_amdgcn_fdot2(as_h2(__builtin_amdgcn_perm(0x64646464u, p0, 0x04030402u)) - zz,
-                                     as_h2(xv[4 * k + 1]), acc, false);
+                                     as_h2(xk.y), acc, false);
         acc = __builtin_amdgcn_fdot2(as_h2(__builtin_amdgcn_perm(0x64646464u, p1, 0x04010400u)) - zz,
-                                     as_h2(xv[4 * k + 2]), acc, false);
+                                     as_h2(xk.z), acc, false);
         acc = __builtin_amdgcn_fdot2(as_h2(__builtin_amdgcn_perm(0x64646464u, p1, 0x04030402u)) - zz,
-                                     as_h2(xv[4 * k + 3]), acc, false);
+                                     as_h2(xk.w), acc, false);
       }
-      part = fmaf(s, acc, part);
+      part = fmaf(sc_g, acc, part);
     }
-    // + 7.5 * scale[row, lane] * Xs[lane] (lane = 0..31 == G) // + 7.5 * scale[row, lane] * Xs[lane] (lane = 0..31 == G) 보정
-    part = fmaf(7.5f * __half2float(sp[lane]), Xs[lane], part);
+    part = fmaf(7.5f * sc_l, Xs[lane], part);
     part = wsum(part);
     if (lane == 0) insert_top4(bv, bi, part, row);
   }
@@ -1863,8 +2400,7 @@ __global__ __launch_bounds__(256) void m1_lm_stage1_4b_k(
   }
 }
 
-// Stage 2: refine all 512 candidates with q4_lo (4->8 delta) and pick argmax strictly among them! // Stage 2: 512개 후보 전체를 q4_lo(4->8 델타)로 정제하고 그중에서 argmax 선택
-// grid 64, block 256 (8 waves = 512 waves total -> 1 wave per candidate!) // grid 64, block 256 (8 웨이브 = 총 512 웨이브 -> 후보당 1 웨이브)
+// Stage 2: refine all 1024 candidates with q4_lo (4->8 delta) + coalesced scale read!
 __global__ __launch_bounds__(256) void m1_lm_stage2_refine_k(
     const uint8_t* __restrict__ q4_lo, const __half* __restrict__ scale,
     const __half* __restrict__ x, const float* __restrict__ Xg,
@@ -1873,6 +2409,7 @@ __global__ __launch_bounds__(256) void m1_lm_stage2_refine_k(
   extern __shared__ uint32_t lds[];
   uint32_t* xs = lds;
   float* Xs = reinterpret_cast<float*>(lds + (H >> 1));
+  __shared__ float s_sc[8][32];
   const int lane = threadIdx.x & 31;
   const int wave = threadIdx.x >> 5;
   const int cid = blockIdx.x * 8 + wave;
@@ -1889,13 +2426,15 @@ __global__ __launch_bounds__(256) void m1_lm_stage2_refine_k(
   if (row < 0) { if (lane == 0) cand_z8[cid] = -1e30f; return; }
   const uint8_t* rp = q4_lo + (size_t)row * row_bytes;
   const __half* sp = scale + (size_t)row * G;
+  const float sc_l = __half2float(sp[lane]);
+  s_sc[wave][lane] = sc_l;
   const h2 c1024 = (h2){(_Float16)1024.0f, (_Float16)1024.0f};
   float part = 0.f;
 #pragma unroll
   for (int c = 0; c < 4; ++c) {
     const int byte_off = (c * 32 + lane) * 16;
     const int g = (c * 8) + (lane >> 2);
-    const float s = __half2float(sp[g]);
+    const float s = s_sc[wave][g];
     const v4u qv = *reinterpret_cast<const v4u*>(rp + byte_off);
     const uint32_t qw[4] = {qv.x, qv.y, qv.z, qv.w};
     const v4u* xq = reinterpret_cast<const v4u*>(xs + byte_off);
@@ -1922,7 +2461,7 @@ __global__ __launch_bounds__(256) void m1_lm_stage2_refine_k(
     }
     part = fmaf(s, acc, part);
   }
-  part = fmaf(-7.5f * __half2float(sp[lane]), Xs[lane], part);
+  part = fmaf(-7.5f * sc_l, Xs[lane], part);
   part = wsum(part);
   if (lane == 0) cand_z8[cid] = cand_z4[cid] + part;
 }
@@ -2069,23 +2608,127 @@ int m1_qk_norm_rope_kvwrite(const void* q, const void* k, const void* v_in,
   return (int)hipGetLastError();
 }
 
-int m1_dattn(int gq, const void* q, const void* K, const void* V,
-             long sKt, long sKh, long sVt, long sVh, const void* d_pos, int nkv, float qscale,
-             void* Op, void* Mp, void* Lp, void* out, void* st) {
-  if (gq == 4)
-    hipLaunchKernelGGL((m1_dattn_split_k<4>), dim3(ATTN_NSPLIT), dim3(32 * nkv), 0, (hipStream_t)st,
-                       (const __half*)q, (const __half*)K, (const __half*)V, sKt, sKh, sVt, sVh,
-                       (const int*)d_pos, qscale, (float*)Op, (float*)Mp, (float*)Lp);
+int m1_qkv_q4hi(int mode_qkv, int nb, const uint64_t* p, const void* x_in,
+                const void* norm_w_perm, float eps, const void* perm16,
+                const void* d_lmode, int in, void* st) {
+  QKVQ4Set qs{};
+  for (int m = 0; m < 3; ++m) {
+    qs.q4[m]    = (const uint8_t*)p[m * 5 + 0];
+    qs.f3[m]    = (const uint8_t*)p[m * 5 + 1];
+    qs.scale[m] = (const __half*)p[m * 5 + 2];
+    qs.zero[m]  = (const __half*)p[m * 5 + 3];
+    qs.y[m]     = (__half*)p[m * 5 + 4];
+  }
+  qs.end[0] = (int)p[15];
+  qs.end[1] = qs.end[0] + (int)p[16];
+  qs.end[2] = qs.end[1] + (int)p[17];
+  // LDS: xs (in*2) + Xs (G*4) + xraw (in*2) = 16.125 KiB for H=4096
+  const size_t lds = (size_t)in * 4 + (size_t)(in >> 7) * 4;
+  hipStream_t s = (hipStream_t)st;
+  if (mode_qkv == 0)
+    hipLaunchKernelGGL((m1_qkv_q4hi_k<0>), dim3(nb), dim3(256), lds, s, qs, (const __half*)x_in,
+                       (const __half*)norm_w_perm, eps, (const uint16_t*)perm16, (const uint8_t*)d_lmode, in);
+  else if (mode_qkv == 1)
+    hipLaunchKernelGGL((m1_qkv_q4hi_k<1>), dim3(nb), dim3(256), lds, s, qs, (const __half*)x_in,
+                       (const __half*)norm_w_perm, eps, (const uint16_t*)perm16, (const uint8_t*)d_lmode, in);
   else
-    return -1;
-  hipLaunchKernelGGL((m1_dattn_reduce_k<ATTN_NSPLIT>), dim3(2 * nkv * gq), dim3(256), 0, (hipStream_t)st,
-                     (const float*)Op, (const float*)Mp, (const float*)Lp, nkv * gq, (__half*)out);
+    hipLaunchKernelGGL((m1_qkv_q4hi_k<2>), dim3(nb), dim3(256), lds, s, qs, (const __half*)x_in,
+                       (const __half*)norm_w_perm, eps, (const uint16_t*)perm16, (const uint8_t*)d_lmode, in);
   return (int)hipGetLastError();
 }
 
-int m1_dattn_kv4(int gq, const void* q, const uint64_t* p,
+int m1_gemv1_q4hi(int bits, int nb, const void* q4_hi, const void* f3,
+                  const void* sc, const void* zr, const void* xp, const void* X,
+                  void* y, const void* res, const void* d_lmode, int out, int in, void* st) {
+  const size_t lds = (size_t)in * 2 + (size_t)(in >> 7) * 4;
+  const int nblk32 = (in >> 7) / 32;  // 1 for H=4096, 3 for I=12288
+  hipStream_t s = (hipStream_t)st;
+  if (bits == 4) {
+    if (nblk32 == 1)
+      hipLaunchKernelGGL((m1_gemv1_q4hi_k<4, 1>), dim3(nb), dim3(256), lds, s,
+                         (const uint8_t*)q4_hi, (const uint8_t*)f3, (const __half*)sc, (const __half*)zr,
+                         (const __half*)xp, (const float*)X, (__half*)y, (const __half*)res,
+                         (const uint8_t*)d_lmode, out, in);
+    else if (nblk32 == 3)
+      hipLaunchKernelGGL((m1_gemv1_q4hi_k<4, 3>), dim3(nb), dim3(256), lds, s,
+                         (const uint8_t*)q4_hi, (const uint8_t*)f3, (const __half*)sc, (const __half*)zr,
+                         (const __half*)xp, (const float*)X, (__half*)y, (const __half*)res,
+                         (const uint8_t*)d_lmode, out, in);
+    else return -1;
+  } else if (bits == 6) {
+    if (nblk32 == 1)
+      hipLaunchKernelGGL((m1_gemv1_q4hi_k<6, 1>), dim3(nb), dim3(256), lds, s,
+                         (const uint8_t*)q4_hi, (const uint8_t*)f3, (const __half*)sc, (const __half*)zr,
+                         (const __half*)xp, (const float*)X, (__half*)y, (const __half*)res,
+                         (const uint8_t*)d_lmode, out, in);
+    else return -1;
+  } else {
+    if (nblk32 == 1)
+      hipLaunchKernelGGL((m1_gemv1_q4hi_k<8, 1>), dim3(nb), dim3(256), lds, s,
+                         (const uint8_t*)q4_hi, (const uint8_t*)f3, (const __half*)sc, (const __half*)zr,
+                         (const __half*)xp, (const float*)X, (__half*)y, (const __half*)res,
+                         (const uint8_t*)d_lmode, out, in);
+    else if (nblk32 == 3)
+      hipLaunchKernelGGL((m1_gemv1_q4hi_k<8, 3>), dim3(nb), dim3(256), lds, s,
+                         (const uint8_t*)q4_hi, (const uint8_t*)f3, (const __half*)sc, (const __half*)zr,
+                         (const __half*)xp, (const float*)X, (__half*)y, (const __half*)res,
+                         (const uint8_t*)d_lmode, out, in);
+    else return -1;
+  }
+  return (int)hipGetLastError();
+}
+
+int m1_gu_q4hi(int bits, int nb, const uint64_t* p, const void* x_in,
+               const void* norm_w_perm, float eps, const void* perm16,
+               void* xp_out, void* X_out, int in, void* st) {
+  GUQ4Set gs{};
+  for (int m = 0; m < 2; ++m) {
+    gs.q4[m]    = (const uint8_t*)p[m * 5 + 0];
+    gs.f3[m]    = (const uint8_t*)p[m * 5 + 1];
+    gs.scale[m] = (const __half*)p[m * 5 + 2];
+    gs.zero[m]  = (const __half*)p[m * 5 + 3];
+    gs.y[m]     = (__half*)p[m * 5 + 4];
+  }
+  gs.out = (int)p[10];
+  const size_t lds = (size_t)in * 4 + (size_t)(in >> 7) * 4;
+  hipStream_t s = (hipStream_t)st;
+  if (bits == 4)
+    hipLaunchKernelGGL((m1_gu_q4hi_k<4>), dim3(nb), dim3(256), lds, s, gs, (const __half*)x_in,
+                       (const __half*)norm_w_perm, eps, (const uint16_t*)perm16,
+                       (__half*)xp_out, (float*)X_out, in);
+  else
+    hipLaunchKernelGGL((m1_gu_q4hi_k<8>), dim3(nb), dim3(256), lds, s, gs, (const __half*)x_in,
+                       (const __half*)norm_w_perm, eps, (const uint16_t*)perm16,
+                       (__half*)xp_out, (float*)X_out, in);
+  return (int)hipGetLastError();
+}
+
+int m1_dattn(int gq, int nsplit, const void* q, const void* K, const void* V,
+             long sKt, long sKh, long sVt, long sVh, const void* d_pos, int nkv, float qscale,
+             void* Op, void* Mp, void* Lp, const void* o_inv, void* out, void* st) {
+  if (gq != 4) return -1;
+  hipStream_t s = (hipStream_t)st;
+  if (nsplit == 32) {
+    hipLaunchKernelGGL((m1_dattn_split_k<4, 32>), dim3(32), dim3(32 * nkv), 0, s,
+                       (const __half*)q, (const __half*)K, (const __half*)V, sKt, sKh, sVt, sVh,
+                       (const int*)d_pos, qscale, (float*)Op, (float*)Mp, (float*)Lp);
+    hipLaunchKernelGGL((m1_dattn_reduce_k<32>), dim3(2 * nkv * gq), dim3(256), 0, s,
+                       (const float*)Op, (const float*)Mp, (const float*)Lp, (const int*)d_pos,
+                       nkv * gq, (const uint16_t*)o_inv, (__half*)out);
+  } else {
+    hipLaunchKernelGGL((m1_dattn_split_k<4, 64>), dim3(64), dim3(32 * nkv), 0, s,
+                       (const __half*)q, (const __half*)K, (const __half*)V, sKt, sKh, sVt, sVh,
+                       (const int*)d_pos, qscale, (float*)Op, (float*)Mp, (float*)Lp);
+    hipLaunchKernelGGL((m1_dattn_reduce_k<64>), dim3(2 * nkv * gq), dim3(256), 0, s,
+                       (const float*)Op, (const float*)Mp, (const float*)Lp, (const int*)d_pos,
+                       nkv * gq, (const uint16_t*)o_inv, (__half*)out);
+  }
+  return (int)hipGetLastError();
+}
+
+int m1_dattn_kv4(int gq, int nsplit, const void* q, const uint64_t* p,
                  const void* cos_tbl, const void* sin_tbl, const void* d_pos,
-                 int nkv, float qscale, void* Op, void* Mp, void* Lp, void* out, void* st) {
+                 int nkv, float qscale, void* Op, void* Mp, void* Lp, const void* o_inv, void* out, void* st) {
   KV4Layer kv{};
   kv.k0        = (const __half*)p[0];
   kv.v0        = (const __half*)p[1];
@@ -2108,36 +2751,59 @@ int m1_dattn_kv4(int gq, const void* q, const uint64_t* p,
   kv.sOh       = (long)p[18];
   kv.n_prompt  = (int)p[19];
   kv.S_vout    = (int)p[20];
+  kv.flags     = (int)p[21];
   if (gq != 4) return -1;
   const bool hk = (kv.khead_cnt != nullptr);
   const int vm = (kv.S_vout <= 0) ? 0 : ((kv.S_vout <= 16) ? 1 : 2);
+  const bool fp = (kv.flags == 3) || (!hk && (kv.flags & 1));
   hipStream_t s = (hipStream_t)st;
-  if (hk && vm == 1)
-    hipLaunchKernelGGL((m1_dattn_kv4_split_k<4, true, 1>), dim3(ATTN_NSPLIT_KV4), dim3(32 * nkv), 0, s,
-                       (const __half*)q, kv, (const __half*)cos_tbl, (const __half*)sin_tbl,
+
+#define KV4_DISPATCH(NS, FP)                                                                         \
+  if (hk && vm == 1)                                                                                 \
+    hipLaunchKernelGGL((m1_dattn_kv4_split_k<4, true, 1, NS, FP>), dim3(NS), dim3(32 * nkv), 0, s,   \
+                       (const __half*)q, kv, (const __half*)cos_tbl, (const __half*)sin_tbl,         \
+                       (const int*)d_pos, qscale, (float*)Op, (float*)Mp, (float*)Lp);               \
+  else if (!hk && vm == 0)                                                                           \
+    hipLaunchKernelGGL((m1_dattn_kv4_split_k<4, false, 0, NS, FP>), dim3(NS), dim3(32 * nkv), 0, s,  \
+                       (const __half*)q, kv, (const __half*)cos_tbl, (const __half*)sin_tbl,         \
+                       (const int*)d_pos, qscale, (float*)Op, (float*)Mp, (float*)Lp);               \
+  else if (hk && vm == 0)                                                                            \
+    hipLaunchKernelGGL((m1_dattn_kv4_split_k<4, true, 0, NS, FP>), dim3(NS), dim3(32 * nkv), 0, s,   \
+                       (const __half*)q, kv, (const __half*)cos_tbl, (const __half*)sin_tbl,         \
+                       (const int*)d_pos, qscale, (float*)Op, (float*)Mp, (float*)Lp);               \
+  else if (!hk && vm == 1)                                                                           \
+    hipLaunchKernelGGL((m1_dattn_kv4_split_k<4, false, 1, NS, FP>), dim3(NS), dim3(32 * nkv), 0, s,  \
+                       (const __half*)q, kv, (const __half*)cos_tbl, (const __half*)sin_tbl,         \
+                       (const int*)d_pos, qscale, (float*)Op, (float*)Mp, (float*)Lp);               \
+  else if (hk)                                                                                       \
+    hipLaunchKernelGGL((m1_dattn_kv4_split_k<4, true, 2, NS, FP>), dim3(NS), dim3(32 * nkv), 0, s,   \
+                       (const __half*)q, kv, (const __half*)cos_tbl, (const __half*)sin_tbl,         \
+                       (const int*)d_pos, qscale, (float*)Op, (float*)Mp, (float*)Lp);               \
+  else                                                                                               \
+    hipLaunchKernelGGL((m1_dattn_kv4_split_k<4, false, 2, NS, FP>), dim3(NS), dim3(32 * nkv), 0, s,  \
+                       (const __half*)q, kv, (const __half*)cos_tbl, (const __half*)sin_tbl,         \
                        (const int*)d_pos, qscale, (float*)Op, (float*)Mp, (float*)Lp);
-  else if (!hk && vm == 0)
-    hipLaunchKernelGGL((m1_dattn_kv4_split_k<4, false, 0>), dim3(ATTN_NSPLIT_KV4), dim3(32 * nkv), 0, s,
-                       (const __half*)q, kv, (const __half*)cos_tbl, (const __half*)sin_tbl,
-                       (const int*)d_pos, qscale, (float*)Op, (float*)Mp, (float*)Lp);
-  else if (hk && vm == 0)
-    hipLaunchKernelGGL((m1_dattn_kv4_split_k<4, true, 0>), dim3(ATTN_NSPLIT_KV4), dim3(32 * nkv), 0, s,
-                       (const __half*)q, kv, (const __half*)cos_tbl, (const __half*)sin_tbl,
-                       (const int*)d_pos, qscale, (float*)Op, (float*)Mp, (float*)Lp);
-  else if (!hk && vm == 1)
-    hipLaunchKernelGGL((m1_dattn_kv4_split_k<4, false, 1>), dim3(ATTN_NSPLIT_KV4), dim3(32 * nkv), 0, s,
-                       (const __half*)q, kv, (const __half*)cos_tbl, (const __half*)sin_tbl,
-                       (const int*)d_pos, qscale, (float*)Op, (float*)Mp, (float*)Lp);
-  else if (hk)
-    hipLaunchKernelGGL((m1_dattn_kv4_split_k<4, true, 2>), dim3(ATTN_NSPLIT_KV4), dim3(32 * nkv), 0, s,
-                       (const __half*)q, kv, (const __half*)cos_tbl, (const __half*)sin_tbl,
-                       (const int*)d_pos, qscale, (float*)Op, (float*)Mp, (float*)Lp);
-  else
-    hipLaunchKernelGGL((m1_dattn_kv4_split_k<4, false, 2>), dim3(ATTN_NSPLIT_KV4), dim3(32 * nkv), 0, s,
-                       (const __half*)q, kv, (const __half*)cos_tbl, (const __half*)sin_tbl,
-                       (const int*)d_pos, qscale, (float*)Op, (float*)Mp, (float*)Lp);
-  hipLaunchKernelGGL((m1_dattn_reduce_k<ATTN_NSPLIT_KV4>), dim3(2 * nkv * gq), dim3(256), 0, s,
-                     (const float*)Op, (const float*)Mp, (const float*)Lp, nkv * gq, (__half*)out);
+
+  if (nsplit == 64) {
+    if (fp) { KV4_DISPATCH(64, true); }
+    else    { KV4_DISPATCH(64, false); }
+    hipLaunchKernelGGL((m1_dattn_reduce_k<64>), dim3(2 * nkv * gq), dim3(256), 0, s,
+                       (const float*)Op, (const float*)Mp, (const float*)Lp, (const int*)d_pos,
+                       nkv * gq, (const uint16_t*)o_inv, (__half*)out);
+  } else if (nsplit == 256) {
+    if (fp) { KV4_DISPATCH(256, true); }
+    else    { KV4_DISPATCH(256, false); }
+    hipLaunchKernelGGL((m1_dattn_reduce_k<256>), dim3(2 * nkv * gq), dim3(256), 0, s,
+                       (const float*)Op, (const float*)Mp, (const float*)Lp, (const int*)d_pos,
+                       nkv * gq, (const uint16_t*)o_inv, (__half*)out);
+  } else {
+    if (fp) { KV4_DISPATCH(128, true); }
+    else    { KV4_DISPATCH(128, false); }
+    hipLaunchKernelGGL((m1_dattn_reduce_k<128>), dim3(2 * nkv * gq), dim3(256), 0, s,
+                       (const float*)Op, (const float*)Mp, (const float*)Lp, (const int*)d_pos,
+                       nkv * gq, (const uint16_t*)o_inv, (__half*)out);
+  }
+#undef KV4_DISPATCH
   return (int)hipGetLastError();
 }
 
@@ -2171,12 +2837,17 @@ int m1_gu_gate_and_refine(int nb,
                           const void* f3_g, const void* sc_g, void* yg,
                           const void* f3_u, const void* sc_u, void* yu,
                           const void* cnorm, float alpha_g, float alpha_u,
+                          void* sg_buf, void* su_buf, void* bsum,
                           void* d_cnt, void* idx_g, void* idx_u,
                           const void* d_lmode,
                           const void* xp, const void* X, int n_int, int in, void* st) {
   hipStream_t s = (hipStream_t)st;
-  hipLaunchKernelGGL(m1_gu_score_compact_k, dim3(1), dim3(1024), 0, s,
+  hipLaunchKernelGGL(m1_gu_score_p1_k, dim3(GU_SCORE_BLOCKS), dim3(256), 0, s,
                      (const __half*)yg, (const __half*)yu, (const float*)cnorm,
+                     (float*)sg_buf, (float*)su_buf, (float*)bsum, (int*)d_cnt,
+                     (const uint8_t*)d_lmode, n_int);
+  hipLaunchKernelGGL(m1_gu_compact_p2_k, dim3(GU_SCORE_BLOCKS), dim3(256), 0, s,
+                     (const float*)sg_buf, (const float*)su_buf, (const float*)bsum,
                      alpha_g, alpha_u, (int*)idx_g, (int*)idx_u, (int*)d_cnt,
                      (const uint8_t*)d_lmode, n_int);
   const size_t lds = (size_t)in * 2 + (size_t)(in >> 7) * 4;
@@ -2188,35 +2859,58 @@ int m1_gu_gate_and_refine(int nb,
   return (int)hipGetLastError();
 }
 
-int m1_silu_down_prep(const void* gt, const void* up, const void* perm, const void* cnorm_perm,
-                      void* xp, void* X, void* sd_buf, void* grp_sd_sum,
+int m1_silu_down_prep(const void* gt, const void* up, const void* perm16, const void* cnorm_perm,
+                      void* xp, void* X, void* grp_sd_sum,
                       float alpha_d, void* grp_offs, void* grp_cnt,
                       const void* d_lmode, int n_int, void* st) {
   hipStream_t s = (hipStream_t)st;
   const int G = n_int / 128;
   hipLaunchKernelGGL(m1_silu_down_score_k, dim3(G), dim3(128), 0, s,
-                     (const __half*)gt, (const __half*)up, (const int64_t*)perm, (const float*)cnorm_perm,
-                     (__half*)xp, (float*)X, (float*)sd_buf, (float*)grp_sd_sum,
+                     (const __half*)gt, (const __half*)up, (const uint16_t*)perm16, (const float*)cnorm_perm,
+                     (__half*)xp, (float*)X, (float*)grp_sd_sum,
                      (const uint8_t*)d_lmode);
   hipLaunchKernelGGL(m1_down_group_count_k, dim3(G), dim3(128), 0, s,
-                     (const float*)sd_buf, (const float*)grp_sd_sum,
+                     (const __half*)xp, (const float*)cnorm_perm, (const float*)grp_sd_sum,
                      alpha_d, (uint8_t*)grp_offs, (uint8_t*)grp_cnt,
                      (const uint8_t*)d_lmode, n_int, G);
+  return (int)hipGetLastError();
+}
+
+int m1_silu_prep_u16(const void* gt, const void* up, const void* perm16,
+                     void* xp, void* X, int n_int, void* st) {
+  hipStream_t s = (hipStream_t)st;
+  hipLaunchKernelGGL(m1_silu_prep_u16_k, dim3(n_int / 128), dim3(128), 0, s,
+                     (const __half*)gt, (const __half*)up, (const uint16_t*)perm16,
+                     (__half*)xp, (float*)X);
+  return (int)hipGetLastError();
+}
+
+int m1_down_col_refine_only(const void* f3_col, const void* scale_T, const void* xp_down,
+                            const void* grp_offs, const void* grp_cnt, void* partial, void* d_n_act,
+                            int out, int n_int, void* st) {
+  hipStream_t s = (hipStream_t)st;
+  hipLaunchKernelGGL(m1_down_col_refine_k, dim3(out / 2048, DOWN_SPLITK), dim3(256), 0, s,
+                     (const uint8_t*)f3_col, (const __half*)scale_T, (const __half*)xp_down,
+                     (const uint8_t*)grp_offs, (const uint8_t*)grp_cnt, (float*)partial,
+                     (int*)d_n_act, out, n_int / 128);
+  return (int)hipGetLastError();
+}
+
+int m1_down_epilogue_only(const void* partial, const void* d_n_act,
+                          const void* y4, const void* h1, void* x_out, int out, void* st) {
+  hipStream_t s = (hipStream_t)st;
+  hipLaunchKernelGGL(m1_down_epilogue_k, dim3(out / 64), dim3(64), 0, s,
+                     (const float*)partial, (const int*)d_n_act,
+                     (const __half*)y4, (const __half*)h1, (__half*)x_out, out);
   return (int)hipGetLastError();
 }
 
 int m1_down_col_refine(const void* f3_col, const void* scale_T, const void* xp_down,
                        const void* grp_offs, const void* grp_cnt, void* partial, void* d_n_act,
                        const void* y4, const void* h1, void* x_out, int out, int n_int, void* st) {
-  hipStream_t s = (hipStream_t)st;
-  hipLaunchKernelGGL(m1_down_col_refine_k, dim3(out / 2048, DOWN_SPLITK), dim3(256), 0, s,
-                     (const uint8_t*)f3_col, (const __half*)scale_T, (const __half*)xp_down,
-                     (const uint8_t*)grp_offs, (const uint8_t*)grp_cnt, (float*)partial,
-                     (int*)d_n_act, out, n_int / 128);
-  hipLaunchKernelGGL(m1_down_epilogue_k, dim3(out / 64), dim3(64), 0, s,
-                     (const float*)partial, (const int*)d_n_act,
-                     (const __half*)y4, (const __half*)h1, (__half*)x_out, out);
-  return (int)hipGetLastError();
+  int rc = m1_down_col_refine_only(f3_col, scale_T, xp_down, grp_offs, grp_cnt, partial, d_n_act, out, n_int, st);
+  if (rc) return rc;
+  return m1_down_epilogue_only(partial, d_n_act, y4, h1, x_out, out, st);
 }
 
 int m1_final_norm(const void* x, const void* w, float eps, void* xo, void* X, int n, void* st) {
@@ -2290,24 +2984,36 @@ def Lib():
         lb.m1_prep16.argtypes = [vp, vp, vp, vp, i32, vp]
         lb.m1_qkv_gemv.restype = i32
         lb.m1_qkv_gemv.argtypes = [i32, i32, vp, vp, vp, vp, f32, vp, vp, i32, vp]
+        lb.m1_qkv_q4hi.restype = i32
+        lb.m1_qkv_q4hi.argtypes = [i32, i32, vp, vp, vp, f32, vp, vp, i32, vp]
         lb.m1_gemv1.restype = i32
         lb.m1_gemv1.argtypes = [i32, i32, vp, vp, vp, vp, vp, vp, vp, vp, vp, vp, vp, vp, i32, i32, vp]
+        lb.m1_gemv1_q4hi.restype = i32
+        lb.m1_gemv1_q4hi.argtypes = [i32, i32, vp, vp, vp, vp, vp, vp, vp, vp, vp, i32, i32, vp]
+        lb.m1_gu_q4hi.restype = i32
+        lb.m1_gu_q4hi.argtypes = [i32, i32, vp, vp, vp, f32, vp, vp, vp, i32, vp]
         lb.m1_qk_norm_rope_kvwrite.restype = i32
         lb.m1_qk_norm_rope_kvwrite.argtypes = [
             vp, vp, vp, vp, vp, vp, vp, vp, i32, f32, vp, vp, vp, i64, i64, i64, i64, i32, i32, vp
         ]
         lb.m1_dattn.restype = i32
-        lb.m1_dattn.argtypes = [i32, vp, vp, vp, i64, i64, i64, i64, vp, i32, f32, vp, vp, vp, vp, vp]
+        lb.m1_dattn.argtypes = [i32, i32, vp, vp, vp, i64, i64, i64, i64, vp, i32, f32, vp, vp, vp, vp, vp, vp]
         lb.m1_dattn_kv4.restype = i32
-        lb.m1_dattn_kv4.argtypes = [i32, vp, vp, vp, vp, vp, i32, f32, vp, vp, vp, vp, vp]
+        lb.m1_dattn_kv4.argtypes = [i32, i32, vp, vp, vp, vp, vp, i32, f32, vp, vp, vp, vp, vp, vp]
         lb.m1_gu_gemv.restype = i32
         lb.m1_gu_gemv.argtypes = [i32, i32, vp, vp, vp, vp, f32, vp, vp, vp, i32, vp]
         lb.m1_gu_gate_and_refine.restype = i32
         lb.m1_gu_gate_and_refine.argtypes = [
-            i32, vp, vp, vp, vp, vp, vp, vp, f32, f32, vp, vp, vp, vp, vp, vp, i32, i32, vp
+            i32, vp, vp, vp, vp, vp, vp, vp, f32, f32, vp, vp, vp, vp, vp, vp, vp, vp, vp, i32, i32, vp
         ]
         lb.m1_silu_down_prep.restype = i32
-        lb.m1_silu_down_prep.argtypes = [vp, vp, vp, vp, vp, vp, vp, vp, f32, vp, vp, vp, i32, vp]
+        lb.m1_silu_down_prep.argtypes = [vp, vp, vp, vp, vp, vp, vp, f32, vp, vp, vp, i32, vp]
+        lb.m1_silu_prep_u16.restype = i32
+        lb.m1_silu_prep_u16.argtypes = [vp, vp, vp, vp, vp, i32, vp]
+        lb.m1_down_col_refine_only.restype = i32
+        lb.m1_down_col_refine_only.argtypes = [vp, vp, vp, vp, vp, vp, vp, i32, i32, vp]
+        lb.m1_down_epilogue_only.restype = i32
+        lb.m1_down_epilogue_only.argtypes = [vp, vp, vp, vp, vp, i32, vp]
         lb.m1_down_col_refine.restype = i32
         lb.m1_down_col_refine.argtypes = [vp, vp, vp, vp, vp, vp, vp, vp, vp, vp, i32, i32, vp]
         lb.m1_final_norm.restype = i32
@@ -2455,11 +3161,13 @@ class M1HipGraphDecoder:
         self.emb_w = model.model.embed_tokens.weight.data  # [V, H] fp16 (on GPU or CPU) // [V, H] fp16 임베딩 (GPU 또는 CPU)
         self.emb_on_gpu = self.emb_w.is_cuda
         self._has_full_seg2 = bool(InitLowBits and not DropRedundantF3)
+        self.use_q4hi = False
 
         # Prepare per-layer decode views (supports both 8-bit init and 4-bit cold-start init) // 층별 디코드 뷰 준비 (8bit 초기화 및 4bit 콜드 스타트 초기화 모두 지원)
         self.layer_aux: list[dict[str, Any]] = []
         for idx, layer in enumerate(model.model.layers):
             a, mlp = layer.self_attn, layer.mlp
+            ln1, ln2 = layer.input_layernorm, layer.post_attention_layernorm
             if InitLowBits and len(a.q_proj._seg_fields) >= 3:
                 q_f3_hi, _ = RepackF3To22(a.q_proj)
                 o_f3_hi, _ = RepackF3To22(a.o_proj)
@@ -2479,6 +3187,13 @@ class M1HipGraphDecoder:
                 q_f3_hi = o_f3_hi = k_seg2 = v_seg2 = None
                 g_f3_nib = u_f3_nib = f3_col = None
                 scale_t, cnorm_orig, cnorm_perm = BuildDownMeta4bit(mlp.down_proj)
+            # Decision K6.1/K6.2: uint16_t perm/inv + pre-permuted RMSNorm weights
+            q_perm16 = a.q_proj.perm.to(torch.uint16).contiguous()
+            o_inv16 = a.o_proj.inv.to(torch.uint16).contiguous()
+            g_perm16 = mlp.gate_proj.perm.to(torch.uint16).contiguous()
+            d_perm16 = mlp.down_proj.perm.to(torch.uint16).contiguous()
+            ln1_w_perm = ln1.weight.data.index_select(0, a.q_proj.perm.long()).contiguous()
+            ln2_w_perm = ln2.weight.data.index_select(0, mlp.gate_proj.perm.long()).contiguous()
             self.layer_aux.append({
                 "q_f3_hi": q_f3_hi,
                 "o_f3_hi": o_f3_hi,
@@ -2490,6 +3205,12 @@ class M1HipGraphDecoder:
                 "down_scale_T": scale_t,
                 "cnorm_orig": cnorm_orig,
                 "cnorm_perm": cnorm_perm,
+                "q_perm16": q_perm16,
+                "o_inv16": o_inv16,
+                "g_perm16": g_perm16,
+                "d_perm16": d_perm16,
+                "ln1_w_perm": ln1_w_perm,
+                "ln2_w_perm": ln2_w_perm,
             })
         if DropRedundantF3:
             gc.collect()
@@ -2505,6 +3226,7 @@ class M1HipGraphDecoder:
         # Start at 0 when init_low_bits=False so unpromoted layers can never dereference null aux pointers. // init_low_bits=False일 때 미승격 층이 null aux 포인터를 역참조하지 않도록 0으로 시작
         init_mode = 2 if InitLowBits else 0
         self.d_layer_mode = torch.full((self.l,), init_mode, dtype=torch.uint8, device=d)
+        self._layer_modes_host: tuple[int, ...] = tuple([init_mode] * self.l)
         self.buf_x0 = torch.empty((self.h,), dtype=torch.float16, device=d)
         self.buf_x1 = torch.empty((self.h,), dtype=torch.float16, device=d)
         self.buf_h1 = torch.empty((self.h,), dtype=torch.float16, device=d)
@@ -2516,12 +3238,15 @@ class M1HipGraphDecoder:
         self.buf_yk = torch.empty((self.nkv * self.hd,), dtype=torch.float16, device=d)
         self.buf_yv = torch.empty((self.nkv * self.hd,), dtype=torch.float16, device=d)
         self.buf_qo = torch.empty((self.nq * self.hd,), dtype=torch.float16, device=d)
-        self.buf_attn_ws = torch.empty((128 * self.nq * (self.hd + 2),), dtype=torch.float32, device=d)
+        # Sized for max(NSPLIT)=256 so slot addresses stay immutable across all length buckets (Decision K1)
+        self.buf_attn_ws = torch.empty((256 * self.nq * (self.hd + 2),), dtype=torch.float32, device=d)
         self.buf_attn_o = torch.empty((self.nq * self.hd,), dtype=torch.float16, device=d)
         self.buf_o = torch.empty((self.h,), dtype=torch.float16, device=d)
         self.buf_yg = torch.empty((self.i,), dtype=torch.float16, device=d)
         self.buf_yu = torch.empty((self.i,), dtype=torch.float16, device=d)
         self.buf_sd = torch.empty((self.i,), dtype=torch.float32, device=d)
+        self.buf_su = torch.empty((self.i,), dtype=torch.float32, device=d)
+        self.buf_gu_bsum = torch.empty((48,), dtype=torch.float32, device=d)
         self.buf_grp_sd_sum = torch.empty((self.i // 128,), dtype=torch.float32, device=d)
         self.buf_cnt = torch.zeros((2,), dtype=torch.int32, device=d)
         self.buf_n_act = torch.zeros((1,), dtype=torch.int32, device=d)
@@ -2530,20 +3255,59 @@ class M1HipGraphDecoder:
         self.buf_grp_offs = torch.empty((self.i,), dtype=torch.uint8, device=d)
         self.buf_grp_cnt = torch.empty((self.i // 128,), dtype=torch.uint8, device=d)
         self.buf_y4 = torch.empty((self.h,), dtype=torch.float16, device=d)
+        # Disjoint fixed buffers for down_proj Pass 1 (buf_y4) and Pass 2 (buf_down_part, buf_n_act) (Decision K5.3)
         self.buf_down_part = torch.empty((32, self.h), dtype=torch.float32, device=d)
-        self.buf_cand_idx = torch.empty((512,), dtype=torch.int32, device=d)
-        self.buf_cand_z4 = torch.empty((512,), dtype=torch.float32, device=d)
-        self.buf_cand_z8 = torch.empty((512,), dtype=torch.float32, device=d)
+        # Decision K7: 256 Stage-1 blocks x top-4 = 1024 candidates (strict superset of 512)
+        self.buf_cand_idx = torch.empty((1024,), dtype=torch.int32, device=d)
+        self.buf_cand_z4 = torch.empty((1024,), dtype=torch.float32, device=d)
+        self.buf_cand_z8 = torch.empty((1024,), dtype=torch.float32, device=d)
 
-        # Cached graphs keyed by (mode, cache_sig, with_lm_head); auto-evicted on cache change/GC // (mode, cache_sig, with_lm_head) 키 기반 캐시 그래프; 캐시 변경/GC 시 자동 축출
-        self._graphs: dict[tuple[str, tuple, bool], torch.cuda.CUDAGraph] = {}
-        self._graph_keep: dict[tuple[str, tuple, bool], list[Any]] = {}
+        # Secondary stream for overlapping down_proj Pass 1 & Pass 2 inside HIP Graph capture (Decision K5.3)
+        self._aux_stream = torch.cuda.Stream(device=d)
+
+        # Cached graphs keyed by (mode, cache_sig, attn_bucket, mlp_profile_sig, with_lm_head) (Decision K1)
+        self._graphs: dict[tuple, torch.cuda.CUDAGraph] = {}
+        self._graph_keep: dict[tuple, list[Any]] = {}
         self._active_cache_sig: tuple | None = None
         self._finalizers: dict[tuple, weakref.finalize] = {}
+
+    def ConvertToQ4Hi(self, *, DropInt64Perm: bool = True) -> None:
+        """Decision K4 + K6.1: Convert disjoint top-4b bitplanes (seg0_0, seg0_1, seg1_0) sequentially one projection
+        at a time into contiguous adjacent-nibble q4_hi (<= +24 MiB startup temp, 0 persistent extra VRAM),
+        and replace int64 perm/inv with uint16 perm16/inv16 (~15.9 MiB saved across 36 layers)."""
+        if self.use_q4hi:
+            return
+        if self._has_full_seg2:
+            raise ValueError("ConvertToQ4Hi requires InitLowBits=False (managed via UnifiedArena with UseQ4Hi=True)")
+        for idx, layer in enumerate(self.model.model.layers):
+            a, mlp = layer.self_attn, layer.mlp
+            for mod in (a.q_proj, a.k_proj, a.v_proj, a.o_proj, mlp.gate_proj, mlp.up_proj, mlp.down_proj):
+                f0 = mod._buffers.get("seg0_0")
+                f1 = mod._buffers.get("seg0_1")
+                f2 = mod._buffers.get("seg1_0")
+                if f0 is not None and f1 is not None and f2 is not None:
+                    q4_hi = nk.PackQ4HiFromF012(f0, f1, f2, mod.out_features, mod.in_features)
+                    mod.register_buffer("q4_hi", q4_hi, persistent=False)
+                    mod._buffers.pop("seg0_0", None)
+                    mod._buffers.pop("seg0_1", None)
+                    mod._buffers.pop("seg1_0", None)
+                    del f0, f1, f2
+                if "inv16" not in mod._buffers and mod._buffers.get("inv") is not None and mod._buffers["inv"].numel() > 0:
+                    mod.register_buffer("inv16", mod._buffers["inv"].to(torch.uint16).contiguous(), persistent=False)
+                if "perm16" not in mod._buffers and mod._buffers.get("perm") is not None and mod._buffers["perm"].numel() > 0:
+                    mod.register_buffer("perm16", mod._buffers["perm"].to(torch.uint16).contiguous(), persistent=False)
+                if DropInt64Perm:
+                    mod.register_buffer("perm", torch.empty((0,), dtype=torch.long, device=self.dev), persistent=False)
+                    mod.register_buffer("inv", torch.empty((0,), dtype=torch.long, device=self.dev), persistent=False)
+        self.use_q4hi = True
+        self.ClearGraphs()
+        gc.collect()
+        torch.cuda.empty_cache()
 
     def SetLayerModes(self, modes: list[int]) -> None:
         """Update per-layer decode modes (0=4b-all, 1=attn68+mlp4, 2=full-3axis) without recapturing HIP Graph."""
         assert len(modes) == self.l
+        self._layer_modes_host = tuple(int(x) for x in modes)
         self.d_layer_mode.copy_(torch.tensor(modes, dtype=torch.uint8), non_blocking=True)
 
     def BindLayerAux(self, idx: int, slots: dict[str, torch.Tensor | None], *, ClearGraphsIfMoved: bool = True) -> None:
@@ -2624,22 +3388,35 @@ class M1HipGraphDecoder:
     def ValidateMode(self, mode: str) -> None:
         if mode not in VALID_MODES:
             raise ValueError(f"Unsupported mode {mode!r}; expected one of {VALID_MODES}")
+        if mode == "fixed8" and self.use_q4hi:
+            raise RuntimeError("mode='fixed8' is not supported after ConvertToQ4Hi()")
         if mode == "fixed8" and not self._has_full_seg2:
             raise RuntimeError("mode='fixed8' requires full NestedLinear seg2_0 (init_low_bits=True, drop_redundant_f3=False)")
 
-    def LaunchStep(self, cache, mode: str, WithLmHead: bool, st: int, *, IsKv4: bool = False) -> list[Any]:
+    def LaunchStep(
+        self,
+        cache,
+        mode: str,
+        WithLmHead: bool,
+        st: int,
+        *,
+        IsKv4: bool = False,
+        attn_bucket: str = "M",
+        mlp_active: frozenset[int] | None = None,
+        stream_obj: torch.cuda.Stream | None = None,
+    ) -> list[Any]:
         self.ValidateMode(mode)
         lb = self.lb
         dev = self.dev
         nb = self.nb
         h, i, nq, nkv, hd = self.h, self.i, self.nq, self.nkv, self.hd
         qscale = float(hd ** -0.5) * math.log2(math.e)
-        nsplit = 128 if IsKv4 else 64
+        nsplit = ATTN_BUCKET_NSPLIT[IsKv4].get(attn_bucket, 128 if IsKv4 else 64)
         o_ptr = self.buf_attn_ws.data_ptr()
         mp = o_ptr + nsplit * nq * hd * 4
         lp = mp + nsplit * nq * 4
 
-        # Embed input token into buf_x0 (if GPU embed) // 입력 토큰을 buf_x0에 임베딩 (GPU 임베딩인 경우)
+        # Embed input token into buf_x0 (if GPU embed)
         if self.emb_on_gpu:
             Check(nk.Launch(dev, lb.m1_embed, self.emb_w.data_ptr(), self.d_tok_in.data_ptr(),
                               self.buf_x0.data_ptr(), h, st), "m1_embed")
@@ -2653,8 +3430,12 @@ class M1HipGraphDecoder:
         lmode_base = self.d_layer_mode.data_ptr()
         kvq = cache.packer.q if IsKv4 else None
         n_prompt = int(cache.n_prompt) if IsKv4 else 0
+        use_q4 = self.use_q4hi
+        # Sequential Pass 1 -> Pass 2 avoids 64-CU GDDR6/L2 contention (measured -1.1 ms faster than dual-stream)
+        use_aux_overlap = False
+        st_aux = 0
 
-        # Keep ctypes param arrays alive across graph capture // 그래프 캡처 동안 ctypes 파라미터 배열 생존 유지
+        # Keep ctypes param arrays & graph events alive across graph capture
         keep_p: list[Any] = []
         for idx, layer in enumerate(self.model.model.layers):
             a, mlp = layer.self_attn, layer.mlp
@@ -2663,29 +3444,47 @@ class M1HipGraphDecoder:
             qp, kp, vp_, op = a.q_proj, a.k_proj, a.v_proj, a.o_proj
             gp, up, dp = mlp.gate_proj, mlp.up_proj, mlp.down_proj
             d_lmode_ptr = (lmode_base + idx) if mode == "option_b" else 0
+            do_mlp_ref = (mode == "option_b") and (mlp_active is None or idx in mlp_active)
 
-            # 1+2. Fused Input RMSNorm + perm + Q/K/V GEMV (eliminates m1_norm_prep_1 launch!)
-            p = (ctypes.c_uint64 * 24)()
-            qf = self.Fptrs(qp)
-            kf = self.Fptrs(kp)
-            vf = self.Fptrs(vp_)
-            qf3 = self.Ptr(aux["q_f3_hi"]) if mode == "option_b" else qf[3]
-            kf3 = self.Ptr(aux["k_seg2"]) if (mode == "option_b" and aux.get("k_seg2") is not None) else kf[3]
-            vf3 = self.Ptr(aux["v_seg2"]) if (mode == "option_b" and aux.get("v_seg2") is not None) else vf[3]
-            vals = [
-                qf[0], qf[1], qf[2], qf3, qp.scale.data_ptr(), qp.zero.data_ptr(), self.buf_yq.data_ptr(),
-                kf[0], kf[1], kf[2], kf3, kp.scale.data_ptr(), kp.zero.data_ptr(), self.buf_yk.data_ptr(),
-                vf[0], vf[1], vf[2], vf3, vp_.scale.data_ptr(), vp_.zero.data_ptr(), self.buf_yv.data_ptr(),
-                qp.out_features, kp.out_features, vp_.out_features,
-            ]
-            p[:] = vals
-            keep_p.append(p)
-            Check(nk.Launch(dev, lb.m1_qkv_gemv, qkv_mode, nb, ctypes.addressof(p),
-                              x_cur.data_ptr(), 0, ln1.weight.data_ptr(), float(ln1.variance_epsilon),
-                              qp.perm.data_ptr(), d_lmode_ptr, h, st), "m1_qkv_gemv")
+            # 1+2. Fused Input RMSNorm + perm + Q/K/V GEMV
+            if use_q4:
+                p = (ctypes.c_uint64 * 18)()
+                qf3 = self.Ptr(aux["q_f3_hi"]) if mode == "option_b" else 0
+                kf3 = self.Ptr(aux["k_seg2"]) if mode == "option_b" else 0
+                vf3 = self.Ptr(aux["v_seg2"]) if mode == "option_b" else 0
+                p[:] = [
+                    qp._buffers["q4_hi"].data_ptr(), qf3, qp.scale.data_ptr(), qp.zero.data_ptr(), self.buf_yq.data_ptr(),
+                    kp._buffers["q4_hi"].data_ptr(), kf3, kp.scale.data_ptr(), kp.zero.data_ptr(), self.buf_yk.data_ptr(),
+                    vp_._buffers["q4_hi"].data_ptr(), vf3, vp_.scale.data_ptr(), vp_.zero.data_ptr(), self.buf_yv.data_ptr(),
+                    qp.out_features, kp.out_features, vp_.out_features,
+                ]
+                keep_p.append(p)
+                Check(nk.Launch(dev, lb.m1_qkv_q4hi, qkv_mode, nb, ctypes.addressof(p),
+                                  x_cur.data_ptr(), aux["ln1_w_perm"].data_ptr(), float(ln1.variance_epsilon),
+                                  aux["q_perm16"].data_ptr(), d_lmode_ptr, h, st), "m1_qkv_q4hi")
+            else:
+                p = (ctypes.c_uint64 * 24)()
+                qf = self.Fptrs(qp)
+                kf = self.Fptrs(kp)
+                vf = self.Fptrs(vp_)
+                qf3 = self.Ptr(aux["q_f3_hi"]) if mode == "option_b" else qf[3]
+                kf3 = self.Ptr(aux["k_seg2"]) if (mode == "option_b" and aux.get("k_seg2") is not None) else kf[3]
+                vf3 = self.Ptr(aux["v_seg2"]) if (mode == "option_b" and aux.get("v_seg2") is not None) else vf[3]
+                p[:] = [
+                    qf[0], qf[1], qf[2], qf3, qp.scale.data_ptr(), qp.zero.data_ptr(), self.buf_yq.data_ptr(),
+                    kf[0], kf[1], kf[2], kf3, kp.scale.data_ptr(), kp.zero.data_ptr(), self.buf_yk.data_ptr(),
+                    vf[0], vf[1], vf[2], vf3, vp_.scale.data_ptr(), vp_.zero.data_ptr(), self.buf_yv.data_ptr(),
+                    qp.out_features, kp.out_features, vp_.out_features,
+                ]
+                keep_p.append(p)
+                Check(nk.Launch(dev, lb.m1_qkv_gemv, qkv_mode, nb, ctypes.addressof(p),
+                                  x_cur.data_ptr(), 0, ln1.weight.data_ptr(), float(ln1.variance_epsilon),
+                                  qp.perm.data_ptr(), d_lmode_ptr, h, st), "m1_qkv_gemv")
 
-            # 3. Fused Q/K norm + RoPE + KV cache in-place write // 3. 융합 Q/K norm + RoPE + KV 캐시 제자리 기록
+            # 3. Fused Q/K norm + RoPE + KV cache in-place write
             cl = cache.layers[idx]
+            # Decision K6.2: when using q4_hi, pre-permute buf_attn_o via o_inv16 right inside m1_dattn_reduce_k!
+            o_inv_ptr = aux["o_inv16"].data_ptr() if use_q4 else 0
             if IsKv4:
                 pl = cache.packed[idx]
                 ok, ov = cl.ok, cl.ov
@@ -2705,9 +3504,10 @@ class M1HipGraphDecoder:
                                   self.buf_qo.data_ptr(), ok.data_ptr(), ov.data_ptr(),
                                   s_ot, s_oh, s_ot, s_oh, nq, nkv, st), "m1_qk_norm_rope_kvwrite_kv4")
 
-                # 4. Phase 2 Fused KV4 On-the-Fly Flash-Decoding (reads PackedLayer + ok/ov directly) // 4. Phase 2 융합 KV4 즉석 Flash-Decoding (PackedLayer + ok/ov 직접 읽기)
-                pk = (ctypes.c_uint64 * 21)()
+                # 4. Phase 2 Fused KV4 On-the-Fly Flash-Decoding
+                pk = (ctypes.c_uint64 * 22)()
                 s_vout = int(pl.vsp.shape[1]) if pl.vsp is not None else 0
+                kv_flags = (1 if getattr(pl, "kc_rope_pair", False) else 0) | (2 if getattr(pl, "kval_is_delta", False) else 0)
                 pk[:] = [
                     pl.k0.data_ptr(), pl.v0.data_ptr(),
                     pl.kc.data_ptr(), pl.vc.data_ptr(), pl.vmm.data_ptr(),
@@ -2717,12 +3517,12 @@ class M1HipGraphDecoder:
                     kvq.k_c[idx].data_ptr(), kvq.k_s[idx].data_ptr(),
                     kvq.k_levels[idx].data_ptr(), kvq.v_levels[idx].data_ptr(),
                     ok.data_ptr(), ov.data_ptr(),
-                    s_ot, s_oh, int(pl.n), s_vout,
+                    s_ot, s_oh, int(pl.n), s_vout, kv_flags,
                 ]
                 keep_p.append(pk)
-                Check(nk.Launch(dev, lb.m1_dattn_kv4, self.gq, self.buf_qo.data_ptr(), ctypes.addressof(pk),
+                Check(nk.Launch(dev, lb.m1_dattn_kv4, self.gq, nsplit, self.buf_qo.data_ptr(), ctypes.addressof(pk),
                                   self.cos_tbl.data_ptr(), self.sin_tbl.data_ptr(), self.d_pos.data_ptr(),
-                                  nkv, qscale, o_ptr, mp, lp, self.buf_attn_o.data_ptr(), st), "m1_dattn_kv4")
+                                  nkv, qscale, o_ptr, mp, lp, o_inv_ptr, self.buf_attn_o.data_ptr(), st), "m1_dattn_kv4")
             else:
                 kb, vb = cl.kb, cl.vb
                 s_kt, s_kh = int(kb.stride(2)), int(kb.stride(1))
@@ -2735,89 +3535,150 @@ class M1HipGraphDecoder:
                                   self.buf_qo.data_ptr(), kb.data_ptr(), vb.data_ptr(),
                                   s_kt, s_kh, s_vt, s_vh, nq, nkv, st), "m1_qk_norm_rope_kvwrite")
 
-                # 4. GQA Flash-Decoding (reads *d_pos) // 4. GQA Flash-Decoding (*d_pos 읽기)
-                Check(nk.Launch(dev, lb.m1_dattn, self.gq, self.buf_qo.data_ptr(), kb.data_ptr(), vb.data_ptr(),
+                # 4. GQA Flash-Decoding (per-bucket nsplit + optional o_inv pre-permute)
+                Check(nk.Launch(dev, lb.m1_dattn, self.gq, nsplit, self.buf_qo.data_ptr(), kb.data_ptr(), vb.data_ptr(),
                                   s_kt, s_kh, s_vt, s_vh, self.d_pos.data_ptr(), nkv, qscale,
-                                  o_ptr, mp, lp, self.buf_attn_o.data_ptr(), st), "m1_dattn")
+                                  o_ptr, mp, lp, o_inv_ptr, self.buf_attn_o.data_ptr(), st), "m1_dattn")
 
-            # 5. o_proj fused perm+prep + 6-bit (or 4/8) GEMV + residual add h1 = x + o (eliminates m1_prep16_k + halves norm2 reads!)
-            of = self.Fptrs(op)
-            of3 = self.Ptr(aux["o_f3_hi"]) if mode == "option_b" else of[3]
-            Check(nk.Launch(dev, lb.m1_gemv1, o_bits, nb, of[0], of[1], of[2], of3,
-                              op.scale.data_ptr(), op.zero.data_ptr(),
-                              self.buf_attn_o.data_ptr(), 0, op.perm.data_ptr(),
-                              self.buf_h1.data_ptr(), x_cur.data_ptr(), d_lmode_ptr, h, h, st), "m1_o_gemv")
+            # 5. o_proj GEMV + residual add h1 = x + o
+            if use_q4:
+                of3 = self.Ptr(aux["o_f3_hi"]) if mode == "option_b" else 0
+                Check(nk.Launch(dev, lb.m1_gemv1_q4hi, o_bits, nb, op._buffers["q4_hi"].data_ptr(), of3,
+                                  op.scale.data_ptr(), op.zero.data_ptr(),
+                                  self.buf_attn_o.data_ptr(), 0,
+                                  self.buf_h1.data_ptr(), x_cur.data_ptr(), d_lmode_ptr, h, h, st), "m1_o_q4hi")
+            else:
+                of = self.Fptrs(op)
+                of3 = self.Ptr(aux["o_f3_hi"]) if mode == "option_b" else of[3]
+                Check(nk.Launch(dev, lb.m1_gemv1, o_bits, nb, of[0], of[1], of[2], of3,
+                                  op.scale.data_ptr(), op.zero.data_ptr(),
+                                  self.buf_attn_o.data_ptr(), 0, op.perm.data_ptr(),
+                                  self.buf_h1.data_ptr(), x_cur.data_ptr(), d_lmode_ptr, h, h, st), "m1_o_gemv")
 
-            # 6+7. Fused Post-attn RMSNorm on h1 + perm + gate/up Pass 1 GEMV (eliminates m1_norm_prep_2 launch!)
-            pg = (ctypes.c_uint64 * 15)()
-            gf = self.Fptrs(gp)
-            uf = self.Fptrs(up)
-            pg[:] = [
-                gf[0], gf[1], gf[2], gf[3], gp.scale.data_ptr(), gp.zero.data_ptr(), self.buf_yg.data_ptr(),
-                uf[0], uf[1], uf[2], uf[3], up.scale.data_ptr(), up.zero.data_ptr(), self.buf_yu.data_ptr(),
-                i,
-            ]
-            keep_p.append(pg)
-            xp_out_p = self.buf_xp_h.data_ptr() if mode == "option_b" else 0
-            xg_out_p = self.buf_xg_h.data_ptr() if mode == "option_b" else 0
-            Check(nk.Launch(dev, lb.m1_gu_gemv, mlp_bits, nb, ctypes.addressof(pg),
-                              self.buf_h1.data_ptr(), 0, ln2.weight.data_ptr(), float(ln2.variance_epsilon),
-                              gp.perm.data_ptr(), xp_out_p, xg_out_p, h, st), "m1_gu_gemv")
+            # 6+7. Fused Post-attn RMSNorm on h1 + perm + gate/up Pass 1 GEMV
+            xp_out_p = self.buf_xp_h.data_ptr() if do_mlp_ref else 0
+            xg_out_p = self.buf_xg_h.data_ptr() if do_mlp_ref else 0
+            if use_q4:
+                pg = (ctypes.c_uint64 * 11)()
+                pg[:] = [
+                    gp._buffers["q4_hi"].data_ptr(), 0, gp.scale.data_ptr(), gp.zero.data_ptr(), self.buf_yg.data_ptr(),
+                    up._buffers["q4_hi"].data_ptr(), 0, up.scale.data_ptr(), up.zero.data_ptr(), self.buf_yu.data_ptr(),
+                    i,
+                ]
+                keep_p.append(pg)
+                Check(nk.Launch(dev, lb.m1_gu_q4hi, mlp_bits, nb, ctypes.addressof(pg),
+                                  self.buf_h1.data_ptr(), aux["ln2_w_perm"].data_ptr(), float(ln2.variance_epsilon),
+                                  aux["g_perm16"].data_ptr(), xp_out_p, xg_out_p, h, st), "m1_gu_q4hi")
+            else:
+                pg = (ctypes.c_uint64 * 15)()
+                gf = self.Fptrs(gp)
+                uf = self.Fptrs(up)
+                pg[:] = [
+                    gf[0], gf[1], gf[2], gf[3], gp.scale.data_ptr(), gp.zero.data_ptr(), self.buf_yg.data_ptr(),
+                    uf[0], uf[1], uf[2], uf[3], up.scale.data_ptr(), up.zero.data_ptr(), self.buf_yu.data_ptr(),
+                    i,
+                ]
+                keep_p.append(pg)
+                Check(nk.Launch(dev, lb.m1_gu_gemv, mlp_bits, nb, ctypes.addressof(pg),
+                                  self.buf_h1.data_ptr(), 0, ln2.weight.data_ptr(), float(ln2.variance_epsilon),
+                                  gp.perm.data_ptr(), xp_out_p, xg_out_p, h, st), "m1_gu_gemv")
 
-            if mode == "option_b":
-                # 8. SwiGLU Jacobian L1-mean gate + fused gate/up 4->8 delta refine // 8. SwiGLU Jacobian L1-평균 게이트 + 융합 gate/up 4->8 델타 정제
+            if do_mlp_ref:
+                # 8. Parallel 24-block SwiGLU Jacobian L1-mean gate + fused gate/up 4->8 delta refine
                 Check(nk.Launch(dev, lb.m1_gu_gate_and_refine, nb,
                                   self.Ptr(aux["gate_f3_nib"]), gp.scale.data_ptr(), self.buf_yg.data_ptr(),
                                   self.Ptr(aux["up_f3_nib"]), up.scale.data_ptr(), self.buf_yu.data_ptr(),
                                   aux["cnorm_orig"].data_ptr(), self.alpha_g[idx], self.alpha_u[idx],
+                                  self.buf_sd.data_ptr(), self.buf_su.data_ptr(), self.buf_gu_bsum.data_ptr(),
                                   self.buf_cnt.data_ptr(), self.buf_idx_g.data_ptr(), self.buf_idx_u.data_ptr(),
                                   d_lmode_ptr,
                                   self.buf_xp_h.data_ptr(), self.buf_xg_h.data_ptr(), i, h, st), "m1_gu_refine")
 
-                # 9. Parallel 96-block SiLU(g)*u + down_proj perm prep + per-group compaction // 9. 병렬 96-블록 SiLU(g)*u + down_proj 치환 준비 + 그룹별 압축
+                # 9. Parallel 96-block SiLU(g)*u + down_proj perm16 prep + zero-sd_buf per-group compaction
                 Check(nk.Launch(dev, lb.m1_silu_down_prep,
                                   self.buf_yg.data_ptr(), self.buf_yu.data_ptr(),
-                                  dp.perm.data_ptr(), aux["cnorm_perm"].data_ptr(),
+                                  aux["d_perm16"].data_ptr(), aux["cnorm_perm"].data_ptr(),
                                   self.buf_xp_i.data_ptr(), self.buf_xg_i.data_ptr(),
-                                  self.buf_sd.data_ptr(), self.buf_grp_sd_sum.data_ptr(),
+                                  self.buf_grp_sd_sum.data_ptr(),
                                   self.alpha_d[idx], self.buf_grp_offs.data_ptr(), self.buf_grp_cnt.data_ptr(),
                                   d_lmode_ptr, i, st), "m1_silu_down_prep")
 
-                # 10. down_proj Pass 1 (4-bit -> buf_y4) + Pass 2 balanced Split-K=32 refine + epilogue (+ h1 -> x_nxt) // 10. down_proj Pass 1 (4bit -> buf_y4) + Pass 2 균형 Split-K=32 정제 + 에필로그 (+ h1 -> x_nxt)
-                df = self.Fptrs(dp)
-                Check(nk.Launch(dev, lb.m1_gemv1, 4, nb, df[0], df[1], df[2], 0,
-                                  dp.scale.data_ptr(), dp.zero.data_ptr(),
-                                  self.buf_xp_i.data_ptr(), self.buf_xg_i.data_ptr(), 0,
-                                  self.buf_y4.data_ptr(), 0, 0, h, i, st), "m1_down_4b")
-                Check(nk.Launch(dev, lb.m1_down_col_refine,
-                                  self.Ptr(aux["down_f3_col"]), aux["down_scale_T"].data_ptr(),
-                                  self.buf_xp_i.data_ptr(), self.buf_grp_offs.data_ptr(),
-                                  self.buf_grp_cnt.data_ptr(), self.buf_down_part.data_ptr(),
-                                  self.buf_n_act.data_ptr(),
-                                  self.buf_y4.data_ptr(), self.buf_h1.data_ptr(), x_nxt.data_ptr(),
-                                  h, i, st), "m1_down_col_refine")
+                # 10. down_proj Pass 1 (4-bit -> buf_y4) + Pass 2 Split-K=16 refine (-> buf_down_part, buf_n_act) + epilogue
+                #     Decision K5.3: overlap Pass 1 & Pass 2 on disjoint buffers via HIP Graph fork/join events!
+                if use_aux_overlap:
+                    ev_fork = torch.cuda.Event()
+                    ev_join = torch.cuda.Event()
+                    keep_p.append(ev_fork)
+                    keep_p.append(ev_join)
+                    ev_fork.record(stream_obj)
+                    self._aux_stream.wait_event(ev_fork)
+                    if use_q4:
+                        Check(nk.Launch(dev, lb.m1_gemv1_q4hi, 4, nb, dp._buffers["q4_hi"].data_ptr(), 0,
+                                          dp.scale.data_ptr(), dp.zero.data_ptr(),
+                                          self.buf_xp_i.data_ptr(), self.buf_xg_i.data_ptr(),
+                                          self.buf_y4.data_ptr(), 0, 0, h, i, st), "m1_down_4b_q4hi")
+                    else:
+                        df = self.Fptrs(dp)
+                        Check(nk.Launch(dev, lb.m1_gemv1, 4, nb, df[0], df[1], df[2], 0,
+                                          dp.scale.data_ptr(), dp.zero.data_ptr(),
+                                          self.buf_xp_i.data_ptr(), self.buf_xg_i.data_ptr(), 0,
+                                          self.buf_y4.data_ptr(), 0, 0, h, i, st), "m1_down_4b")
+                    Check(nk.Launch(dev, lb.m1_down_col_refine_only,
+                                      self.Ptr(aux["down_f3_col"]), aux["down_scale_T"].data_ptr(),
+                                      self.buf_xp_i.data_ptr(), self.buf_grp_offs.data_ptr(),
+                                      self.buf_grp_cnt.data_ptr(), self.buf_down_part.data_ptr(),
+                                      self.buf_n_act.data_ptr(), h, i, st_aux), "m1_down_col_refine_only")
+                    ev_join.record(self._aux_stream)
+                    stream_obj.wait_event(ev_join)
+                    Check(nk.Launch(dev, lb.m1_down_epilogue_only,
+                                      self.buf_down_part.data_ptr(), self.buf_n_act.data_ptr(),
+                                      self.buf_y4.data_ptr(), self.buf_h1.data_ptr(), x_nxt.data_ptr(),
+                                      h, st), "m1_down_epilogue_only")
+                else:
+                    if use_q4:
+                        Check(nk.Launch(dev, lb.m1_gemv1_q4hi, 4, nb, dp._buffers["q4_hi"].data_ptr(), 0,
+                                          dp.scale.data_ptr(), dp.zero.data_ptr(),
+                                          self.buf_xp_i.data_ptr(), self.buf_xg_i.data_ptr(),
+                                          self.buf_y4.data_ptr(), 0, 0, h, i, st), "m1_down_4b_q4hi")
+                    else:
+                        df = self.Fptrs(dp)
+                        Check(nk.Launch(dev, lb.m1_gemv1, 4, nb, df[0], df[1], df[2], 0,
+                                          dp.scale.data_ptr(), dp.zero.data_ptr(),
+                                          self.buf_xp_i.data_ptr(), self.buf_xg_i.data_ptr(), 0,
+                                          self.buf_y4.data_ptr(), 0, 0, h, i, st), "m1_down_4b")
+                    Check(nk.Launch(dev, lb.m1_down_col_refine,
+                                      self.Ptr(aux["down_f3_col"]), aux["down_scale_T"].data_ptr(),
+                                      self.buf_xp_i.data_ptr(), self.buf_grp_offs.data_ptr(),
+                                      self.buf_grp_cnt.data_ptr(), self.buf_down_part.data_ptr(),
+                                      self.buf_n_act.data_ptr(),
+                                      self.buf_y4.data_ptr(), self.buf_h1.data_ptr(), x_nxt.data_ptr(),
+                                      h, i, st), "m1_down_col_refine")
             else:
-                # fixed4 / fixed8 graph path: stock silu_prep + down_proj (+ h1 epilogue) // fixed4 / fixed8 그래프 경로: 기본 silu_prep + down_proj (+ h1 에필로그)
-                import decode_step
-                ls = decode_step.Lib()
-                Check(nk.Launch(dev, ls.ds_silu_prep, self.buf_yg.data_ptr(), self.buf_yu.data_ptr(),
-                                  dp.perm.data_ptr(), self.buf_xp_i.data_ptr(), self.buf_xg_i.data_ptr(), i, st),
-                       "ds_silu_prep")
-                df = self.Fptrs(dp)
-                Check(nk.Launch(dev, lb.m1_gemv1, mlp_bits, nb, df[0], df[1], df[2], df[3],
-                                  dp.scale.data_ptr(), dp.zero.data_ptr(),
-                                  self.buf_xp_i.data_ptr(), self.buf_xg_i.data_ptr(), 0,
-                                  x_nxt.data_ptr(), self.buf_h1.data_ptr(), 0, h, i, st), "m1_down_fixed")
+                # Demoted option_b MLP layer (Decision K1: Pass-2 nodes omitted!) OR fixed4 / fixed8 path
+                Check(nk.Launch(dev, lb.m1_silu_prep_u16, self.buf_yg.data_ptr(), self.buf_yu.data_ptr(),
+                                  aux["d_perm16"].data_ptr(), self.buf_xp_i.data_ptr(), self.buf_xg_i.data_ptr(),
+                                  i, st), "m1_silu_prep_u16")
+                if use_q4:
+                    Check(nk.Launch(dev, lb.m1_gemv1_q4hi, mlp_bits, nb, dp._buffers["q4_hi"].data_ptr(), 0,
+                                      dp.scale.data_ptr(), dp.zero.data_ptr(),
+                                      self.buf_xp_i.data_ptr(), self.buf_xg_i.data_ptr(),
+                                      x_nxt.data_ptr(), self.buf_h1.data_ptr(), 0, h, i, st), "m1_down_q4hi_demoted")
+                else:
+                    df = self.Fptrs(dp)
+                    Check(nk.Launch(dev, lb.m1_gemv1, mlp_bits, nb, df[0], df[1], df[2], df[3],
+                                      dp.scale.data_ptr(), dp.zero.data_ptr(),
+                                      self.buf_xp_i.data_ptr(), self.buf_xg_i.data_ptr(), 0,
+                                      x_nxt.data_ptr(), self.buf_h1.data_ptr(), 0, h, i, st), "m1_down_fixed")
 
             x_cur, x_nxt = x_nxt, x_cur
 
-        # Final RMSNorm -> buf_xp_h, buf_Xg_h // 최종 RMSNorm -> buf_xp_h, buf_Xg_h
+        # Final RMSNorm -> buf_xp_h, buf_Xg_h
         fnorm = self.model.model.norm
         Check(nk.Launch(dev, lb.m1_final_norm, x_cur.data_ptr(), fnorm.weight.data_ptr(),
                           float(fnorm.variance_epsilon), self.buf_xp_h.data_ptr(), self.buf_xg_h.data_ptr(),
                           h, st), "m1_final_norm")
 
-        # Two-Stage Nested lm_head -> d_tok_out // 2단계 중첩 lm_head -> d_tok_out
+        # Two-Stage Nested lm_head -> d_tok_out
         if WithLmHead:
             Check(nk.Launch(dev, lb.m1_lm_two_stage,
                               self.lm["q4_hi"].data_ptr(), self.lm["q4_lo"].data_ptr(),
@@ -2828,21 +3689,35 @@ class M1HipGraphDecoder:
                               self.v, h, st), "m1_lm_two_stage")
         return keep_p
 
-    def Capture(self, cache, mode: str = "option_b", WithLmHead: bool = True) -> torch.cuda.CUDAGraph:
+    def _ProfileKey(self, mode: str) -> tuple:
+        if mode != "option_b":
+            return (0, 0, None)
+        m_attn = sum(1 for x in self._layer_modes_host if x >= 1)
+        m_mlp = sum(1 for x in self._layer_modes_host if x >= 2)
+        mlp_active = frozenset(idx for idx, x in enumerate(self._layer_modes_host) if x >= 2) if m_mlp < self.l else None
+        return (m_attn, m_mlp, mlp_active)
+
+    def Capture(
+        self,
+        cache,
+        mode: str = "option_b",
+        WithLmHead: bool = True,
+        *,
+        attn_bucket: str = "M",
+    ) -> torch.cuda.CUDAGraph:
         sig = self.CacheSignature(cache)
-        # Evict graphs bound to any previous cache to prevent GPU graph-pool leak & dangling pointers // GPU 그래프 풀 누수 및 댕글링 포인터 방지를 위해 이전 캐시에 바인딩된 그래프 축출
         if self._active_cache_sig is not None and self._active_cache_sig != sig:
             self.ClearGraphs()
         self._active_cache_sig = sig
         if sig not in self._finalizers:
             self._finalizers[sig] = weakref.finalize(cache, self.EvictCacheSig, sig)
 
-        key = (mode, sig, WithLmHead)
+        prof_key = self._ProfileKey(mode)
+        mlp_active = prof_key[2]
+        key = (mode, sig, attn_bucket, prof_key, WithLmHead)
         if key in self._graphs:
             return self._graphs[key]
 
-        # Save slot 0 (144 KiB total across 36 layers) and capture at d_pos = 0 (L = 1) // 36개 층 전체 슬롯 0(총 144 KiB)을 백업하고 d_pos = 0 (L = 1)에서 캡처하여
-        # so uninitialized KV tail [n_in .. capacity-1] is NEVER read or written (zero NaN leak!). // 초기화되지 않은 KV 꼬리 [n_in .. capacity-1]를 절대 읽거나 쓰지 않도록 함 (NaN 누수 방지)
         saved_k0 = [cl.kb[:, :, 0:1, :].clone() for cl in cache.layers]
         saved_v0 = [cl.vb[:, :, 0:1, :].clone() for cl in cache.layers]
         try:
@@ -2851,14 +3726,20 @@ class M1HipGraphDecoder:
             s = torch.cuda.Stream(device=self.dev)
             s.wait_stream(torch.cuda.current_stream(self.dev))
             with torch.cuda.stream(s):
-                keep_warm = self.LaunchStep(cache, mode, WithLmHead, s.cuda_stream)
+                keep_warm = self.LaunchStep(
+                    cache, mode, WithLmHead, s.cuda_stream,
+                    attn_bucket=attn_bucket, mlp_active=mlp_active, stream_obj=s,
+                )
             torch.cuda.current_stream(self.dev).wait_stream(s)
             torch.cuda.synchronize(self.dev)
             del keep_warm
 
             g = torch.cuda.CUDAGraph()
             with torch.cuda.graph(g, stream=s):
-                keep_cap = self.LaunchStep(cache, mode, WithLmHead, s.cuda_stream)
+                keep_cap = self.LaunchStep(
+                    cache, mode, WithLmHead, s.cuda_stream,
+                    attn_bucket=attn_bucket, mlp_active=mlp_active, stream_obj=s,
+                )
             torch.cuda.synchronize(self.dev)
             self._graphs[key] = g
             self._graph_keep[key] = keep_cap
@@ -2870,10 +3751,20 @@ class M1HipGraphDecoder:
             torch.cuda.synchronize(self.dev)
             del saved_k0, saved_v0
 
-    def StepToken(self, cache, tok_id: int, pos: int, mode: str = "option_b", WithLmHead: bool = True) -> int:
+    def StepToken(
+        self,
+        cache,
+        tok_id: int,
+        pos: int,
+        mode: str = "option_b",
+        WithLmHead: bool = True,
+        *,
+        attn_bucket: str | None = None,
+    ) -> int:
         """Execute one T=1 decode step via HIP Graph and return next greedy token id."""
         self.ValidateMode(mode)
-        g = self.Capture(cache, mode=mode, WithLmHead=WithLmHead)
+        bkt = attn_bucket if attn_bucket is not None else SelectAttnBucket(pos + 1)
+        g = self.Capture(cache, mode=mode, WithLmHead=WithLmHead, attn_bucket=bkt)
         self.d_pos.fill_(pos)
         if self.emb_on_gpu:
             self.d_tok_in.fill_(tok_id)
@@ -2884,7 +3775,14 @@ class M1HipGraphDecoder:
             return int(self.d_tok_out.item())
         return 0
 
-    def CaptureKv4(self, packed_cache, mode: str = "option_b", WithLmHead: bool = True) -> torch.cuda.CUDAGraph:
+    def CaptureKv4(
+        self,
+        packed_cache,
+        mode: str = "option_b",
+        WithLmHead: bool = True,
+        *,
+        attn_bucket: str = "M",
+    ) -> torch.cuda.CUDAGraph:
         """Capture a single 36-layer Phase 2 fused KV4 HIP Graph (zero sk/sv, zero expand_layer)."""
         self.ValidateMode(mode)
         packed_cache.PreallocOutputKv(self.nkv, self.hd, torch.float16, self.dev)
@@ -2895,27 +3793,34 @@ class M1HipGraphDecoder:
         if sig not in self._finalizers:
             self._finalizers[sig] = weakref.finalize(packed_cache, self.EvictCacheSig, sig)
 
-        key = (mode, sig, WithLmHead)
+        prof_key = self._ProfileKey(mode)
+        mlp_active = prof_key[2]
+        key = (mode, sig, attn_bucket, prof_key, WithLmHead)
         if key in self._graphs:
             return self._graphs[key]
 
         saved_ok0 = [cl.ok[:, :, 0:1, :].clone() for cl in packed_cache.layers]
         saved_ov0 = [cl.ov[:, :, 0:1, :].clone() for cl in packed_cache.layers]
         try:
-            # Capture at d_pos = n_prompt so write index (pos - n_prompt) == 0 is in-bounds in ok/ov // ok/ov 쓰기 인덱스 (pos - n_prompt) == 0이 범위 내이도록 d_pos = n_prompt에서 캡처
             self.d_pos.fill_(int(packed_cache.n_prompt))
             self.d_tok_in.fill_(0)
             s = torch.cuda.Stream(device=self.dev)
             s.wait_stream(torch.cuda.current_stream(self.dev))
             with torch.cuda.stream(s):
-                keep_warm = self.LaunchStep(packed_cache, mode, WithLmHead, s.cuda_stream, IsKv4=True)
+                keep_warm = self.LaunchStep(
+                    packed_cache, mode, WithLmHead, s.cuda_stream,
+                    IsKv4=True, attn_bucket=attn_bucket, mlp_active=mlp_active, stream_obj=s,
+                )
             torch.cuda.current_stream(self.dev).wait_stream(s)
             torch.cuda.synchronize(self.dev)
             del keep_warm
 
             g = torch.cuda.CUDAGraph()
             with torch.cuda.graph(g, stream=s):
-                keep_cap = self.LaunchStep(packed_cache, mode, WithLmHead, s.cuda_stream, IsKv4=True)
+                keep_cap = self.LaunchStep(
+                    packed_cache, mode, WithLmHead, s.cuda_stream,
+                    IsKv4=True, attn_bucket=attn_bucket, mlp_active=mlp_active, stream_obj=s,
+                )
             torch.cuda.synchronize(self.dev)
             self._graphs[key] = g
             self._graph_keep[key] = keep_cap
@@ -2927,14 +3832,24 @@ class M1HipGraphDecoder:
             torch.cuda.synchronize(self.dev)
             del saved_ok0, saved_ov0
 
-    def StepTokenKv4(self, packed_cache, tok_id: int, pos: int, mode: str = "option_b", WithLmHead: bool = True) -> int:
+    def StepTokenKv4(
+        self,
+        packed_cache,
+        tok_id: int,
+        pos: int,
+        mode: str = "option_b",
+        WithLmHead: bool = True,
+        *,
+        attn_bucket: str | None = None,
+    ) -> int:
         """Phase 2 Fused KV4 decode step via HIP Graph replay (0 sk/sv, 0 expand_layer, 0 Python loop)."""
         self.ValidateMode(mode)
         if pos < packed_cache.n_prompt or pos >= packed_cache.capacity:
             raise RuntimeError(
                 f"step_token_kv4 pos={pos} out of bounds [n_prompt={packed_cache.n_prompt}, cap={packed_cache.capacity})"
             )
-        g = self.CaptureKv4(packed_cache, mode=mode, WithLmHead=WithLmHead)
+        bkt = attn_bucket if attn_bucket is not None else SelectAttnBucket(pos + 1)
+        g = self.CaptureKv4(packed_cache, mode=mode, WithLmHead=WithLmHead, attn_bucket=bkt)
         self.d_pos.fill_(pos)
         if self.emb_on_gpu:
             self.d_tok_in.fill_(tok_id)

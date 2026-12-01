@@ -549,10 +549,10 @@ __global__ __launch_bounds__(256) void dequant_k(FIELD_ARGS, const __half* __res
 
 // Packed fields -> fp16 W[out, in] in original column order: one block per row dequantizes the row (permuted // 패킹된 필드 -> 원래 열 순서의 fp16 W[out, in]: 행당 1개 블록이 행을 역양자화하여(치환 순서,
 // order, same math as dequant_k) into LDS, then writes W[o, j] = row[inv[j]] with 16-byte coalesced stores. // dequant_k와 동일 수식) LDS에 둔 뒤 16바이트 병합 저장으로 W[o, j] = row[inv[j]] 기록
-template <FIELD_TPL>
-__global__ __launch_bounds__(128) void dequant_orig_k(FIELD_ARGS, const __half* __restrict__ scale,
+template <FIELD_TPL, bool INV16>
+__global__ __launch_bounds__(256) void dequant_orig_k(FIELD_ARGS, const __half* __restrict__ scale,
                                                       const __half* __restrict__ zero, float offset,
-                                                      const int64_t* __restrict__ inv, __half* __restrict__ Wt,
+                                                      const void* __restrict__ inv, __half* __restrict__ Wt,
                                                       int out, int in) {
   extern __shared__ uint32_t lds[];
   __half* wl = reinterpret_cast<__half*>(lds);
@@ -588,11 +588,231 @@ __global__ __launch_bounds__(128) void dequant_orig_k(FIELD_ARGS, const __half* 
   }
   __syncthreads();
   __half* wr = Wt + o * (size_t)in;
-  for (int j0 = threadIdx.x * 8; j0 < in; j0 += blockDim.x * 8) {
+  if constexpr (INV16) {
+    const uint16_t* __restrict__ inv16 = reinterpret_cast<const uint16_t*>(inv);
+    for (int j0 = threadIdx.x * 8; j0 < in; j0 += blockDim.x * 8) {
+      const v4u iv = *reinterpret_cast<const v4u*>(inv16 + j0);
+      const uint16_t* idx = reinterpret_cast<const uint16_t*>(&iv);
+      __half h[8];
+#pragma unroll
+      for (int i = 0; i < 8; ++i) h[i] = wl[idx[i]];
+      *reinterpret_cast<v4u*>(wr + j0) = *reinterpret_cast<v4u*>(h);
+    }
+  } else {
+    const int64_t* __restrict__ inv64 = reinterpret_cast<const int64_t*>(inv);
+    for (int j0 = threadIdx.x * 8; j0 < in; j0 += blockDim.x * 8) {
+      __half h[8];
+#pragma unroll
+      for (int i = 0; i < 8; ++i) h[i] = wl[inv64[j0 + i]];
+      *reinterpret_cast<v4u*>(wr + j0) = *reinterpret_cast<v4u*>(h);
+    }
+  }
+}
+
+// Decision K4/K9.3: Dequantize contiguous adjacent-nibble q4_hi [out, in/2] (+ optional streamed seg2_0 f3 [out, in/2])
+// into original column order fp16 W[out, in] (bit-exact match to dequant_orig_k).
+template <bool HAS_F3, bool INV16>
+__global__ __launch_bounds__(256) void dequant_q4hi_orig_k(
+    const uint8_t* __restrict__ q4_hi, const uint8_t* __restrict__ f3,
+    const __half* __restrict__ scale, const __half* __restrict__ zero, float offset,
+    const void* __restrict__ inv, __half* __restrict__ Wt, int out, int in) {
+  extern __shared__ uint32_t lds[];
+  __half* wl = reinterpret_cast<__half*>(lds);
+  const int C2 = in >> 1;
+  const int G = in >> 7;
+  const size_t o = blockIdx.x;
+  const uint8_t* __restrict__ qh_row = q4_hi + o * (size_t)C2;
+  const uint8_t* __restrict__ f3_row = HAS_F3 ? (f3 + o * (size_t)C2) : nullptr;
+  for (int blk8 = threadIdx.x; blk8 < (in >> 3); blk8 += blockDim.x) {
+    const int c0 = blk8 << 3;
+    const int g = c0 >> 7;
+    const float s = __half2float(scale[o * G + g]);
+    const float zz = __half2float(zero[o * G + g]) - offset;
+    const uint32_t qw = *reinterpret_cast<const uint32_t*>(qh_row + (blk8 << 2));
+    uint32_t f3_lo = 0u, f3_hi = 0u;
+    if constexpr (HAS_F3) {
+      const bool hi_half = (c0 >= C2);
+      const int f3_off = hi_half ? (c0 - C2) : c0;
+      const uint2 fw = *reinterpret_cast<const uint2*>(f3_row + f3_off);
+      if (hi_half) {
+        f3_lo = (fw.x >> 4) & 0x0F0F0F0Fu;
+        f3_hi = (fw.y >> 4) & 0x0F0F0F0Fu;
+      } else {
+        f3_lo = fw.x & 0x0F0F0F0Fu;
+        f3_hi = fw.y & 0x0F0F0F0Fu;
+      }
+    }
     __half h[8];
 #pragma unroll
-    for (int i = 0; i < 8; ++i) h[i] = wl[inv[j0 + i]];
-    *reinterpret_cast<v4u*>(wr + j0) = *reinterpret_cast<v4u*>(h);
+    for (int i = 0; i < 4; ++i) {
+      const uint32_t byte_q = (qw >> (i * 8)) & 0xFFu;
+      uint32_t q_even = (byte_q & 0x0Fu) << 4;
+      uint32_t q_odd  = (byte_q & 0xF0u);
+      if constexpr (HAS_F3) {
+        const uint32_t fl = (i < 2) ? (f3_lo >> (i * 16)) : (f3_hi >> ((i - 2) * 16));
+        q_even |= (fl & 0x0Fu);
+        q_odd  |= ((fl >> 8) & 0x0Fu);
+      }
+      h[2 * i + 0] = __float2half_rn(s * ((float)q_even - zz));
+      h[2 * i + 1] = __float2half_rn(s * ((float)q_odd - zz));
+    }
+    *reinterpret_cast<v4u*>(wl + c0) = *reinterpret_cast<v4u*>(h);
+  }
+  __syncthreads();
+  __half* wr = Wt + o * (size_t)in;
+  if constexpr (INV16) {
+    const uint16_t* __restrict__ inv16 = reinterpret_cast<const uint16_t*>(inv);
+    for (int j0 = threadIdx.x * 8; j0 < in; j0 += blockDim.x * 8) {
+      const v4u iv = *reinterpret_cast<const v4u*>(inv16 + j0);
+      const uint16_t* idx = reinterpret_cast<const uint16_t*>(&iv);
+      __half h[8];
+#pragma unroll
+      for (int i = 0; i < 8; ++i) h[i] = wl[idx[i]];
+      *reinterpret_cast<v4u*>(wr + j0) = *reinterpret_cast<v4u*>(h);
+    }
+  } else {
+    const int64_t* __restrict__ inv64 = reinterpret_cast<const int64_t*>(inv);
+    for (int j0 = threadIdx.x * 8; j0 < in; j0 += blockDim.x * 8) {
+      __half h[8];
+#pragma unroll
+      for (int i = 0; i < 8; ++i) h[i] = wl[inv64[j0 + i]];
+      *reinterpret_cast<v4u*>(wr + j0) = *reinterpret_cast<v4u*>(h);
+    }
+  }
+}
+
+// Decision K4: Convert disjoint top-4-bit bitplanes (f0 2b, f1 1b, f2 1b) -> contiguous adjacent-nibble q4_hi [out, in/2]
+__global__ __launch_bounds__(256) void pack_q4hi_from_f012_k(
+    const uint8_t* __restrict__ f0, const uint8_t* __restrict__ f1, const uint8_t* __restrict__ f2,
+    uint8_t* __restrict__ q4_hi, int out, int in) {
+  const int C8 = in >> 3;
+  const int C2 = in >> 1;
+  const int n_word = C8 >> 3;  // 8 bytes of f1/f2 per thread -> 4 bytes (uint32_t) per b=0..7 in q4_hi
+  const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (idx >= (size_t)out * n_word) return;
+  const size_t o = idx / n_word;
+  const int a0 = (int)(idx % n_word) << 3;
+  const uint2 f0_a = *reinterpret_cast<const uint2*>(f0 + o * (size_t)(2 * C8) + a0);
+  const uint2 f0_b = *reinterpret_cast<const uint2*>(f0 + o * (size_t)(2 * C8) + C8 + a0);
+  const uint2 f1_w = *reinterpret_cast<const uint2*>(f1 + o * (size_t)C8 + a0);
+  const uint2 f2_w = *reinterpret_cast<const uint2*>(f2 + o * (size_t)C8 + a0);
+  uint8_t* __restrict__ dst = q4_hi + o * (size_t)C2;
+#pragma unroll
+  for (int b = 0; b < 8; ++b) {
+    const uint2 f0w = (b & 1) ? f0_b : f0_a;
+    const int sh0 = 2 * (b >> 1);
+    const uint32_t c_lo = (((f0w.x >> sh0) & 0x03030303u) << 2)
+                        | (((f1_w.x >> b) & 0x01010101u) << 1)
+                        | ((f2_w.x >> b) & 0x01010101u);
+    const uint32_t c_hi = (((f0w.y >> sh0) & 0x03030303u) << 2)
+                        | (((f1_w.y >> b) & 0x01010101u) << 1)
+                        | ((f2_w.y >> b) & 0x01010101u);
+    // Pack 8 adjacent 4-bit codes [c_lo bytes 0..3, c_hi bytes 0..3] into 4 bytes
+    const uint32_t b0 = (c_lo & 0x0Fu) | (((c_lo >> 8) & 0x0Fu) << 4);
+    const uint32_t b1 = ((c_lo >> 16) & 0x0Fu) | (((c_lo >> 24) & 0x0Fu) << 4);
+    const uint32_t b2 = (c_hi & 0x0Fu) | (((c_hi >> 8) & 0x0Fu) << 4);
+    const uint32_t b3 = ((c_hi >> 16) & 0x0Fu) | (((c_hi >> 24) & 0x0Fu) << 4);
+    *reinterpret_cast<uint32_t*>(dst + ((a0 + b * C8) >> 1)) = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+  }
+}
+
+// Decision K9.2: Fused HIP transition repack kernels (0 temp buffers, 1x bandwidth)
+__global__ __launch_bounds__(256) void repack_seg2_to_22_hi_k(
+    const uint8_t* __restrict__ src, uint8_t* __restrict__ dst, int out, int in) {
+  const int C4 = in >> 2;
+  const int C2 = in >> 1;
+  const int nw = C4 >> 2;
+  const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (idx >= (size_t)out * nw) return;
+  const size_t o = idx / nw;
+  const int k4 = (int)(idx % nw) << 2;
+  const uint8_t* sr = src + o * (size_t)C2;
+  const uint32_t w0 = *reinterpret_cast<const uint32_t*>(sr + k4);
+  const uint32_t w1 = *reinterpret_cast<const uint32_t*>(sr + C4 + k4);
+  *reinterpret_cast<uint32_t*>(dst + o * (size_t)C4 + k4) = ((w0 >> 2) & 0x33333333u) | (w1 & 0xCCCCCCCCu);
+}
+
+// Decision K4/K9.2: Contiguous adjacent 2-bit f3_hi [out, in/4] (4 adjacent cols per byte) matching q4_hi layout
+__global__ __launch_bounds__(256) void repack_seg2_to_22_hi_adj_k(
+    const uint8_t* __restrict__ src, uint8_t* __restrict__ dst, int out, int in) {
+  const int C2 = in >> 1;
+  const int C4 = in >> 2;
+  const int C8 = in >> 3;
+  const int nw = C8 >> 2;  // 16 src bytes -> 4 dst bytes in first half + 4 dst bytes in second half
+  const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (idx >= (size_t)out * nw) return;
+  const size_t o = idx / nw;
+  const int k4 = (int)(idx % nw) << 2;
+  const v4u sw = *reinterpret_cast<const v4u*>(src + o * (size_t)C2 + k4 * 4);
+  const uint32_t w[4] = {sw.x, sw.y, sw.z, sw.w};
+  uint32_t d_lo = 0u, d_hi = 0u;
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const uint32_t v = w[i];
+    const uint32_t b0 = v & 0xFFu, b1 = (v >> 8) & 0xFFu, b2 = (v >> 16) & 0xFFu, b3 = (v >> 24) & 0xFFu;
+    const uint32_t lo_b = ((b0 >> 2) & 3u) | (((b1 >> 2) & 3u) << 2) | (((b2 >> 2) & 3u) << 4) | (((b3 >> 2) & 3u) << 6);
+    const uint32_t hi_b = ((b0 >> 6) & 3u) | (((b1 >> 6) & 3u) << 2) | (((b2 >> 6) & 3u) << 4) | (((b3 >> 6) & 3u) << 6);
+    d_lo |= (lo_b << (i * 8));
+    d_hi |= (hi_b << (i * 8));
+  }
+  uint8_t* dr = dst + o * (size_t)C4;
+  *reinterpret_cast<uint32_t*>(dr + k4) = d_lo;
+  *reinterpret_cast<uint32_t*>(dr + C8 + k4) = d_hi;
+}
+
+__global__ __launch_bounds__(256) void repack_seg2_to_nib_k(
+    const uint8_t* __restrict__ src, uint8_t* __restrict__ dst, int out, int in) {
+  const int C2 = in >> 1;
+  const int C4 = in >> 2;
+  const int nw = C4 >> 2;
+  const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (idx >= (size_t)out * nw) return;
+  const size_t o = idx / nw;
+  const int k4 = (int)(idx % nw) << 2;
+  const uint2 sw = *reinterpret_cast<const uint2*>(src + o * (size_t)C2 + k4 * 2);
+  const uint8_t* b = reinterpret_cast<const uint8_t*>(&sw);
+  const uint32_t d_lo = ((uint32_t)((b[0] & 0x0Fu) | ((b[1] & 0x0Fu) << 4)))
+                      | ((uint32_t)((b[2] & 0x0Fu) | ((b[3] & 0x0Fu) << 4)) << 8)
+                      | ((uint32_t)((b[4] & 0x0Fu) | ((b[5] & 0x0Fu) << 4)) << 16)
+                      | ((uint32_t)((b[6] & 0x0Fu) | ((b[7] & 0x0Fu) << 4)) << 24);
+  const uint32_t d_hi = ((uint32_t)((b[0] >> 4) | (b[1] & 0xF0u)))
+                      | ((uint32_t)((b[2] >> 4) | (b[3] & 0xF0u)) << 8)
+                      | ((uint32_t)((b[4] >> 4) | (b[5] & 0xF0u)) << 16)
+                      | ((uint32_t)((b[6] >> 4) | (b[7] & 0xF0u)) << 24);
+  uint8_t* dr = dst + o * (size_t)C2;
+  *reinterpret_cast<uint32_t*>(dr + k4) = d_lo;
+  *reinterpret_cast<uint32_t*>(dr + C4 + k4) = d_hi;
+}
+
+__global__ __launch_bounds__(256) void repack_seg2_to_down_col_k(
+    const uint8_t* __restrict__ src, uint8_t* __restrict__ dst, int out, int in) {
+  __shared__ uint8_t tile[64][33];
+  const int C2 = in >> 1;
+  const int out2 = out >> 1;
+  const int j0 = blockIdx.x * 32;
+  const int o0 = blockIdx.y * 64;
+  const int tx = threadIdx.x;  // 0..31
+  const int ty = threadIdx.y;  // 0..7
+  if (j0 + tx < C2) {
+#pragma unroll
+    for (int r = 0; r < 64; r += 8) {
+      const int row = o0 + ty + r;
+      tile[ty + r][tx] = (row < out) ? src[(size_t)row * C2 + j0 + tx] : 0;
+    }
+  }
+  __syncthreads();
+  const int ob = (o0 >> 1) + tx;
+  if (ob < out2) {
+#pragma unroll
+    for (int c = 0; c < 32; c += 8) {
+      const int cc = ty + c;
+      if (j0 + cc < C2) {
+        const uint8_t b0 = tile[2 * tx][cc];
+        const uint8_t b1 = tile[2 * tx + 1][cc];
+        dst[(size_t)(j0 + cc) * out2 + ob] = (uint8_t)((b0 & 0x0Fu) | ((b1 & 0x0Fu) << 4));
+        dst[(size_t)(C2 + j0 + cc) * out2 + ob] = (uint8_t)((b0 >> 4) | (b1 & 0xF0u));
+      }
+    }
   }
 }
 
@@ -751,19 +971,96 @@ extern "C" int nk_dequant(int mode, int orig, const void* f0_, const void* f1_, 
 }
 
 extern "C" int nk_dequant_orig(int mode, const void* f0_, const void* f1_, const void* f2_, const void* f3_,
-                               const void* scale, const void* zero, float offset, const void* inv, void* Wt,
-                               int out, int in, void* stream) {
+                               const void* scale, const void* zero, float offset, const void* inv, int inv16,
+                               void* Wt, int out, int in, void* stream) {
   const uint8_t *f0 = (const uint8_t*)f0_, *f1 = (const uint8_t*)f1_, *f2 = (const uint8_t*)f2_,
                 *f3 = (const uint8_t*)f3_;
   hipStream_t st = (hipStream_t)stream;
   const size_t lds = (size_t)in * 2;
 #define DQO_LAUNCH(M, W0, P0, W1, P1, W2, P2, W3, P3, R_, TT_)                                                 \
   case M:                                                                                                      \
-    hipLaunchKernelGGL((dequant_orig_k<W0, P0, W1, P1, W2, P2, W3, P3>), dim3(out), dim3(128), lds, st,       \
-                       FIELD_PASS, (const __half*)scale, (const __half*)zero, offset, (const int64_t*)inv,     \
-                       (__half*)Wt, out, in);                                                                   \
+    if (inv16)                                                                                                 \
+      hipLaunchKernelGGL((dequant_orig_k<W0, P0, W1, P1, W2, P2, W3, P3, true>), dim3(out), dim3(256), lds, st,\
+                         FIELD_PASS, (const __half*)scale, (const __half*)zero, offset, inv, (__half*)Wt,      \
+                         out, in);                                                                             \
+    else                                                                                                       \
+      hipLaunchKernelGGL((dequant_orig_k<W0, P0, W1, P1, W2, P2, W3, P3, false>), dim3(out), dim3(256), lds, st,\
+                         FIELD_PASS, (const __half*)scale, (const __half*)zero, offset, inv, (__half*)Wt,      \
+                         out, in);                                                                             \
     break;
   switch (mode) { MODE_SWITCH(DQO_LAUNCH, 0, 0) default: return -1; }
+  return (int)hipGetLastError();
+}
+
+extern "C" int nk_dequant_q4hi_orig(const void* q4_hi, const void* f3, const void* scale, const void* zero,
+                                    float offset, const void* inv, int inv16, void* Wt, int out, int in,
+                                    void* stream) {
+  hipStream_t st = (hipStream_t)stream;
+  const size_t lds = (size_t)in * 2;
+  if (f3 != nullptr) {
+    if (inv16)
+      hipLaunchKernelGGL((dequant_q4hi_orig_k<true, true>), dim3(out), dim3(256), lds, st,
+                         (const uint8_t*)q4_hi, (const uint8_t*)f3, (const __half*)scale, (const __half*)zero,
+                         offset, inv, (__half*)Wt, out, in);
+    else
+      hipLaunchKernelGGL((dequant_q4hi_orig_k<true, false>), dim3(out), dim3(256), lds, st,
+                         (const uint8_t*)q4_hi, (const uint8_t*)f3, (const __half*)scale, (const __half*)zero,
+                         offset, inv, (__half*)Wt, out, in);
+  } else {
+    if (inv16)
+      hipLaunchKernelGGL((dequant_q4hi_orig_k<false, true>), dim3(out), dim3(256), lds, st,
+                         (const uint8_t*)q4_hi, nullptr, (const __half*)scale, (const __half*)zero,
+                         offset, inv, (__half*)Wt, out, in);
+    else
+      hipLaunchKernelGGL((dequant_q4hi_orig_k<false, false>), dim3(out), dim3(256), lds, st,
+                         (const uint8_t*)q4_hi, nullptr, (const __half*)scale, (const __half*)zero,
+                         offset, inv, (__half*)Wt, out, in);
+  }
+  return (int)hipGetLastError();
+}
+
+extern "C" int nk_pack_q4hi_from_f012(const void* f0, const void* f1, const void* f2, void* q4_hi,
+                                      int out, int in, void* stream) {
+  hipStream_t st = (hipStream_t)stream;
+  const size_t n = (size_t)out * (in >> 6);
+  dim3 grid((unsigned)((n + 255) / 256));
+  hipLaunchKernelGGL(pack_q4hi_from_f012_k, grid, dim3(256), 0, st,
+                     (const uint8_t*)f0, (const uint8_t*)f1, (const uint8_t*)f2, (uint8_t*)q4_hi, out, in);
+  return (int)hipGetLastError();
+}
+
+extern "C" int nk_repack_seg2_to_22_hi(const void* src, void* dst, int out, int in, void* stream) {
+  hipStream_t st = (hipStream_t)stream;
+  const size_t n = (size_t)out * (in >> 4);
+  dim3 grid((unsigned)((n + 255) / 256));
+  hipLaunchKernelGGL(repack_seg2_to_22_hi_k, grid, dim3(256), 0, st,
+                     (const uint8_t*)src, (uint8_t*)dst, out, in);
+  return (int)hipGetLastError();
+}
+
+extern "C" int nk_repack_seg2_to_22_hi_adj(const void* src, void* dst, int out, int in, void* stream) {
+  hipStream_t st = (hipStream_t)stream;
+  const size_t n = (size_t)out * (in >> 5);
+  dim3 grid((unsigned)((n + 255) / 256));
+  hipLaunchKernelGGL(repack_seg2_to_22_hi_adj_k, grid, dim3(256), 0, st,
+                     (const uint8_t*)src, (uint8_t*)dst, out, in);
+  return (int)hipGetLastError();
+}
+
+extern "C" int nk_repack_seg2_to_nib(const void* src, void* dst, int out, int in, void* stream) {
+  hipStream_t st = (hipStream_t)stream;
+  const size_t n = (size_t)out * (in >> 4);
+  dim3 grid((unsigned)((n + 255) / 256));
+  hipLaunchKernelGGL(repack_seg2_to_nib_k, grid, dim3(256), 0, st,
+                     (const uint8_t*)src, (uint8_t*)dst, out, in);
+  return (int)hipGetLastError();
+}
+
+extern "C" int nk_repack_seg2_to_down_col(const void* src, void* dst, int out, int in, void* stream) {
+  hipStream_t st = (hipStream_t)stream;
+  dim3 grid(((in >> 1) + 31) / 32, (out + 63) / 64);
+  hipLaunchKernelGGL(repack_seg2_to_down_col_k, grid, dim3(32, 8), 0, st,
+                     (const uint8_t*)src, (uint8_t*)dst, out, in);
   return (int)hipGetLastError();
 }
 """
@@ -841,7 +1138,19 @@ def Lib():
             l.nk_dequant.restype = i32
             l.nk_dequant.argtypes = [i32, i32] + [vp] * 6 + [f32, vp, vp, i32, i32, vp]
             l.nk_dequant_orig.restype = i32
-            l.nk_dequant_orig.argtypes = [i32] + [vp] * 6 + [f32, vp, vp, i32, i32, vp]
+            l.nk_dequant_orig.argtypes = [i32] + [vp] * 6 + [f32, vp, i32, vp, i32, i32, vp]
+            l.nk_dequant_q4hi_orig.restype = i32
+            l.nk_dequant_q4hi_orig.argtypes = [vp, vp, vp, vp, f32, vp, i32, vp, i32, i32, vp]
+            l.nk_pack_q4hi_from_f012.restype = i32
+            l.nk_pack_q4hi_from_f012.argtypes = [vp, vp, vp, vp, i32, i32, vp]
+            l.nk_repack_seg2_to_22_hi.restype = i32
+            l.nk_repack_seg2_to_22_hi.argtypes = [vp, vp, i32, i32, vp]
+            l.nk_repack_seg2_to_22_hi_adj.restype = i32
+            l.nk_repack_seg2_to_22_hi_adj.argtypes = [vp, vp, i32, i32, vp]
+            l.nk_repack_seg2_to_nib.restype = i32
+            l.nk_repack_seg2_to_nib.argtypes = [vp, vp, i32, i32, vp]
+            l.nk_repack_seg2_to_down_col.restype = i32
+            l.nk_repack_seg2_to_down_col.argtypes = [vp, vp, i32, i32, vp]
             _lib = l
         except Exception as e:  # noqa: BLE001
             _err = f"{type(e).__name__}: {e}"
@@ -1046,14 +1355,71 @@ def DequantOrig(nl) -> torch.Tensor:
     l = Lib()
     dev = nl.scale.device
     w = torch.empty((nl.out_features, nl.in_features), dtype=torch.float16, device=dev)
-    f = FieldPtrs(nl)
+    inv_u16 = nl._buffers.get("inv16")
+    inv_ptr = inv_u16.data_ptr() if inv_u16 is not None else nl.inv.data_ptr()
+    inv_is_16 = 1 if inv_u16 is not None else 0
     r = nl.Bits
+    offset = (2 ** (8 - r) - 1) / 2
+    q4_hi = nl._buffers.get("q4_hi")
+    if q4_hi is not None:
+        f3_buf = nl._buffers.get("seg2_0") if nl.n_present >= 3 else None
+        f3_ptr = f3_buf.data_ptr() if f3_buf is not None else 0
+        err = Launch(dev, l.nk_dequant_q4hi_orig, q4_hi.data_ptr(), f3_ptr, nl.scale.data_ptr(),
+                     nl.zero.data_ptr(), offset, inv_ptr, inv_is_16, w.data_ptr(),
+                     nl.out_features, nl.in_features, Stream(dev))
+        if err:
+            raise RuntimeError(f"nk_dequant_q4hi_orig error {err}")
+        return w
+    f = FieldPtrs(nl)
     err = Launch(dev, l.nk_dequant_orig, ModeOf(nl._seg_fields), f[0], f[1], f[2], f[3], nl.scale.data_ptr(),
-                  nl.zero.data_ptr(), (2 ** (8 - r) - 1) / 2, nl.inv.data_ptr(), w.data_ptr(),
+                  nl.zero.data_ptr(), offset, inv_ptr, inv_is_16, w.data_ptr(),
                   nl.out_features, nl.in_features, Stream(dev))
     if err:
         raise RuntimeError(f"nk_dequant_orig error {err}")
     return w
+
+
+def PackQ4HiFromF012(f0: torch.Tensor, f1: torch.Tensor, f2: torch.Tensor, out_f: int, in_f: int) -> torch.Tensor:
+    l = Lib()
+    dev = f0.device
+    dst = torch.empty((out_f, in_f // 2), dtype=torch.uint8, device=dev)
+    err = Launch(dev, l.nk_pack_q4hi_from_f012, f0.data_ptr(), f1.data_ptr(), f2.data_ptr(),
+                 dst.data_ptr(), out_f, in_f, Stream(dev))
+    if err:
+        raise RuntimeError(f"nk_pack_q4hi_from_f012 error {err}")
+    return dst
+
+
+def RepackSeg2To22HiInto(src: torch.Tensor, dst: torch.Tensor, out_f: int, in_f: int) -> None:
+    l = Lib()
+    dev = src.device
+    err = Launch(dev, l.nk_repack_seg2_to_22_hi, src.data_ptr(), dst.data_ptr(), out_f, in_f, Stream(dev))
+    if err:
+        raise RuntimeError(f"nk_repack_seg2_to_22_hi error {err}")
+
+
+def RepackSeg2To22HiAdjInto(src: torch.Tensor, dst: torch.Tensor, out_f: int, in_f: int) -> None:
+    l = Lib()
+    dev = src.device
+    err = Launch(dev, l.nk_repack_seg2_to_22_hi_adj, src.data_ptr(), dst.data_ptr(), out_f, in_f, Stream(dev))
+    if err:
+        raise RuntimeError(f"nk_repack_seg2_to_22_hi_adj error {err}")
+
+
+def RepackSeg2ToNibInto(src: torch.Tensor, dst: torch.Tensor, out_f: int, in_f: int) -> None:
+    l = Lib()
+    dev = src.device
+    err = Launch(dev, l.nk_repack_seg2_to_nib, src.data_ptr(), dst.data_ptr(), out_f, in_f, Stream(dev))
+    if err:
+        raise RuntimeError(f"nk_repack_seg2_to_nib error {err}")
+
+
+def RepackSeg2ToDownColInto(src: torch.Tensor, dst: torch.Tensor, out_f: int, in_f: int) -> None:
+    l = Lib()
+    dev = src.device
+    err = Launch(dev, l.nk_repack_seg2_to_down_col, src.data_ptr(), dst.data_ptr(), out_f, in_f, Stream(dev))
+    if err:
+        raise RuntimeError(f"nk_repack_seg2_to_down_col error {err}")
 
 
 def Dequant(nl, Orig: bool = False) -> torch.Tensor:
@@ -1097,7 +1463,7 @@ def Linear(nl, x: torch.Tensor) -> torch.Tensor:
     tokens = x2.shape[0]
     if tokens == 0:
         return x.new_empty(*lead, nl.out_features)
-    if tokens <= GEMV_MAX_T:
+    if tokens <= GEMV_MAX_T and nl._buffers.get("q4_hi") is None:
         x2 = x2.contiguous()
         if tokens == 1:
             dev = x2.device

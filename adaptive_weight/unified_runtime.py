@@ -92,13 +92,21 @@ class UnifiedRuntime:
             DropRedundantF3=True,
             InitLowBits=False,
         )
+        # Decision K4 + K6.1: convert top-4b bitplanes -> contiguous q4_hi + uint16 perm/inv (<= +24 MiB temp, -15.9 MiB saved)
+        self.engine.ConvertToQ4Hi(DropInt64Perm=True)
 
-        # Resident KV4 quantizer + packer (~0.6 MiB) // 상주 KV4 양자화기 + 패커 (~0.6 MiB)
+        # Resident KV4 quantizer + fused HIP packer (~0.6 MiB, reuses engine cos/sin tables)
         self.kvq = kv_quant_sim.LoadQuantizer("nuq4-o1p", kvq_calib, self.model)
-        self.packer = KVPacker(self.kvq, k_out_dtype=torch.float32)
+        self.packer = KVPacker(
+            self.kvq,
+            k_out_dtype=torch.float32,
+            use_hip=True,
+            cos_tbl=self.engine.cos_tbl,
+            sin_tbl=self.engine.sin_tbl,
+        )
 
-        # Hooks: MUST register LayerHooks BEFORE PackHooks to enforce demote-before-pack invariant (Decision 10) // 훅: 패킹 전 강등 불변식을 지키기 위해 반드시 LayerHooks를 PackHooks보다 먼저 등록 (결정 10)
-        self.layer_hooks = LayerHooks(self.model, self.dev, self.host)
+        # Hooks: MUST register LayerHooks BEFORE PackHooks to enforce demote-before-pack invariant (Decision 10 & K9.1)
+        self.layer_hooks = LayerHooks(self.model, self.dev, self.host, AsyncPrefetch=True)
         self.pack_hooks = PackHooks(self.model, Timing=False, MemDiag=False)
 
         self.arena = UnifiedArena(
@@ -200,14 +208,15 @@ class UnifiedRuntime:
         peak_alloc_prefill = int(torch.cuda.max_memory_allocated(dev))
         peak_rsvd_prefill = int(torch.cuda.max_memory_reserved(dev))
 
-        # 3. Post-prefill decode promotion (Decision 10: expand to m_attn, m_mlp now that prefill acts & sk/sv are freed) // 3. 프리필 후 디코드 승격 (결정 10: 프리필 활성화 및 sk/sv 해제 후 m_attn, m_mlp로 확장)
+        # 3. Post-prefill decode promotion (Decision 10 & K1: expand to m_attn, m_mlp and pre-capture all spanned buckets)
         t_dec_trans0 = time.perf_counter()
         dec_res = self.arena.SetResidency(m_attn_dec, m_mlp_dec, self.host, self.engine)
-        # Pre-capture HIP Graph during transition so decode_ms_per_tok measures pure replay latency // 전환 중 HIP Graph를 사전 캡처하여 decode_ms_per_tok이 순수 재생 지연시간만 측정하도록 함
-        if use_kv4:
-            self.engine.CaptureKv4(cache, mode=mode, WithLmHead=True)
-        else:
-            self.engine.Capture(cache, mode=mode, WithLmHead=True)
+        spanned_buckets = sel.get("spanned_buckets") or [sel.get("attn_bucket", "M")]
+        for bkt in spanned_buckets:
+            if use_kv4:
+                self.engine.CaptureKv4(cache, mode=mode, WithLmHead=True, attn_bucket=bkt)
+            else:
+                self.engine.Capture(cache, mode=mode, WithLmHead=True, attn_bucket=bkt)
         torch.cuda.synchronize(dev)
         t_dec_trans = time.perf_counter() - t_dec_trans0
 
@@ -249,6 +258,8 @@ class UnifiedRuntime:
             "m_mlp": m_mlp_dec,
             "m_attn_pre": m_attn_pre,
             "m_mlp_pre": m_mlp_pre,
+            "attn_bucket": sel.get("attn_bucket"),
+            "spanned_buckets": spanned_buckets,
             "pre_transition_s": round(t_pre_trans, 4),
             "dec_transition_s": round(t_dec_trans, 4),
             "prefill_s": round(prefill_s, 4),

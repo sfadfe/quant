@@ -60,45 +60,298 @@ def Sha(t) -> str:
     return hashlib.sha1(t.contiguous().view(-1).cpu().numpy().tobytes()).hexdigest()[:16]
 
 
-class LayerHooks:
-    """Pre/post hooks on every decoder layer. obs: allocator counters. stream: promote before / demote after."""
+_ATTN_LEAVES = ("q_proj", "k_proj", "v_proj", "o_proj")
+_MLP_LEAVES = ("gate_proj", "up_proj", "down_proj")
 
-    def __init__(self, model, dev, host=None, LayerEvents: bool = False) -> None:
+
+class LayerHooks:
+    """Pre/post hooks on every decoder layer. obs: allocator counters. stream: promote before / demote after.
+
+    When AsyncPrefetch=True and host is not None (Decision K9.1), splits per-layer 8-bit streaming into
+    self_attn and mlp on a dedicated copy stream with hipEvent handoffs, keeping live promoted weights <= 1 layer.
+    """
+
+    def __init__(self, model, dev, host=None, LayerEvents: bool = False, AsyncPrefetch: bool = False) -> None:
         import torch
 
         self.model, self.dev, self.host = model, dev, host
         self.layer_events = LayerEvents
+        self.async_prefetch = bool(AsyncPrefetch) and (host is not None)
+        self._n_layers = len(model.model.layers)
+        self._copy_stream = torch.cuda.Stream(device=self.dev) if self.async_prefetch else None
+        self._pending: dict[tuple[int, str], tuple[Any, Any]] = {}
+        self._promoted_mods: set[tuple[int, Any]] = set()
+        self._stage_bufs: dict[tuple[str, str, str], Any] = {}
+        self._ev_attn_free = None
+        self._ev_mlp_free = None
+        self._copy_stream_used = False
+        self._layer_bytes_up: dict[int, int] = {}
+        self._layer_prom_host_ms: dict[int, float] = {}
+        self._layer_bytes_down: dict[int, int] = {}
+        self._layer_dem_host_ms: dict[int, float] = {}
         self.lev: list = []
         self.active = False
         self.keep_resident: set[int] = set()
         self.rec: dict[str, list] = {}
         self.ev: list = []
         self.hs = []
-        for i, layer in enumerate(model.model.layers):
-            self.hs.append(layer.register_forward_pre_hook(self.Pre(i)))
-            self.hs.append(layer.register_forward_hook(self.Post(i)))
+        if self.async_prefetch:
+            for i, layer in enumerate(model.model.layers):
+                self.hs.append(layer.register_forward_pre_hook(self._LayerPre(i)))
+                self.hs.append(layer.self_attn.register_forward_pre_hook(self._AttnPre(i)))
+                self.hs.append(layer.self_attn.register_forward_hook(self._AttnPost(i)))
+                self.hs.append(layer.mlp.register_forward_pre_hook(self._MlpPre(i)))
+                self.hs.append(layer.mlp.register_forward_hook(self._MlpPost(i)))
+                self.hs.append(layer.register_forward_hook(self._LayerPost(i)))
+        else:
+            for i, layer in enumerate(model.model.layers):
+                self.hs.append(layer.register_forward_pre_hook(self.Pre(i)))
+                self.hs.append(layer.register_forward_hook(self.Post(i)))
         self.torch = torch
 
     def Start(self, keep_resident: set[int] | None = None) -> None:
+        if self.async_prefetch and (self._pending or self._promoted_mods or self._copy_stream_used):
+            self._CleanupAsync()
         self.rec = {"a_pre": [], "a_mid": [], "a_post": [], "max_post": [], "prom_host_ms": [], "dem_host_ms": [],
                     "bytes_up": [], "bytes_down": []}
         self.ev = []
         self.lev = []
+        self._pending = {}
+        self._promoted_mods = set()
+        self._ev_attn_free = None
+        self._ev_mlp_free = None
+        self._copy_stream_used = False
+        self._layer_bytes_up = {}
+        self._layer_prom_host_ms = {}
+        self._layer_bytes_down = {}
+        self._layer_dem_host_ms = {}
         self.keep_resident = set(keep_resident) if keep_resident else set()
         self.active = True
 
+    def _CleanupAsync(self) -> None:
+        if not self.async_prefetch:
+            return
+        need_sync = bool(self._pending or self._promoted_mods or self._copy_stream_used or self._stage_bufs)
+        if need_sync and self._copy_stream is not None:
+            self._copy_stream.synchronize()
+            self.torch.cuda.synchronize(self.dev)
+        self._pending.clear()
+        for li, m in list(self._promoted_mods):
+            if li not in self.keep_resident and m.Bits == 8:
+                m.Demote()
+        self._promoted_mods.clear()
+        self._stage_bufs.clear()
+        self._ev_attn_free = None
+        self._ev_mlp_free = None
+        self._copy_stream_used = False
+
     def Stop(self) -> dict[str, list]:
         self.active = False
+        self._CleanupAsync()
         if self.ev:
             self.torch.cuda.synchronize(self.dev)
             self.rec["prom_gpu_ms"] = [a.elapsed_time(b) for a, b in self.ev]
         if self.lev:
             self.torch.cuda.synchronize(self.dev)
-            self.rec["layer_gpu_ms"] = [a.elapsed_time(b) for a, b in self.lev]
-            self.rec["gap_gpu_ms"] = [self.lev[j][1].elapsed_time(self.lev[j + 1][0]) for j in range(len(self.lev) - 1)]
+            done = [(a, b) for a, b in self.lev if b is not None]
+            self.rec["layer_gpu_ms"] = [a.elapsed_time(b) for a, b in done]
+            self.rec["gap_gpu_ms"] = [done[j][1].elapsed_time(done[j + 1][0]) for j in range(len(done) - 1)]
         self.ev = []
         self.lev = []
         return self.rec
+
+    def _GroupMods(self, i: int, part: str) -> list[tuple[str, Any]]:
+        layer = self.model.model.layers[i]
+        if part == "attn":
+            parent = layer.self_attn
+            return [(f"model.layers.{i}.self_attn.{leaf}", getattr(parent, leaf)) for leaf in _ATTN_LEAVES]
+        parent = layer.mlp
+        return [(f"model.layers.{i}.mlp.{leaf}", getattr(parent, leaf)) for leaf in _MLP_LEAVES]
+
+    def _PrefetchGroup(self, i: int, part: str, wait_event=None) -> int:
+        from nested_linear import Fields
+
+        cu = self.torch.cuda
+        to_promote = []
+        for name, m in self._GroupMods(i, part):
+            if m.Bits == 8:
+                continue
+            si = m.n_present
+            src = {}
+            for fi in range(len(Fields(m.widths[si])) if si < len(m.widths) else 0):
+                key = (name, f"seg{si}_{fi}")
+                if key not in self.host:
+                    raise KeyError(f"layer {i}: host copy has no {key}")
+                src[key[1]] = self.host[key]
+            to_promote.append((name, m, src))
+        if not to_promote:
+            self._pending[(i, part)] = (None, ())
+            return 0
+        use_staging = i not in self.keep_resident
+        into_per_mod: list[dict[str, Any] | None] = []
+        ev_alloc = None
+        if use_staging:
+            # Fixed preallocated staging slabs (Attn <= 20 MiB + MLP <= 72 MiB = <= 92 MiB exact):
+            # avoids per-layer _copy_stream allocs + record_stream caching-allocator growth (Decision K9.1 / BP6).
+            allocated_any = False
+            for name, _m, src in to_promote:
+                leaf = name.rsplit(".", 1)[-1]
+                into: dict[str, Any] = {}
+                for buf_name, hbuf in src.items():
+                    skey = (part, leaf, buf_name)
+                    dst = self._stage_bufs.get(skey)
+                    if dst is None or tuple(dst.shape) != tuple(hbuf.shape) or dst.dtype != hbuf.dtype:
+                        dst = self.torch.empty(hbuf.shape, dtype=hbuf.dtype, device=self.dev)
+                        self._stage_bufs[skey] = dst
+                        allocated_any = True
+                    into[buf_name] = dst
+                into_per_mod.append(into)
+            if allocated_any:
+                ev_alloc = cu.Event(enable_timing=False)
+                ev_alloc.record(cu.current_stream(self.dev))
+        else:
+            into_per_mod = [None] * len(to_promote)
+        t0 = time.perf_counter()
+        e0 = cu.Event(enable_timing=True) if self.layer_events else None
+        ev_ready = cu.Event(enable_timing=self.layer_events)
+        restored = 0
+        tensors: list[Any] = []
+        self._copy_stream_used = True
+        with cu.stream(self._copy_stream):
+            if ev_alloc is not None:
+                self._copy_stream.wait_event(ev_alloc)
+            if wait_event is not None:
+                self._copy_stream.wait_event(wait_event)
+            if e0 is not None:
+                e0.record(self._copy_stream)
+            for (_name, m, src), into in zip(to_promote, into_per_mod):
+                restored += m.Promote(src, into=into, NonBlocking=True)
+                if m.Bits != 8:
+                    raise RuntimeError(f"layer {i}: promoted to {m.Bits}, expected 8")
+                self._promoted_mods.add((i, m))
+                if not use_staging:
+                    for buf_name, _f in m._seg_fields[-1]:
+                        tensors.append(m._buffers[buf_name])
+            ev_ready.record(self._copy_stream)
+        host_ms = (time.perf_counter() - t0) * 1e3
+        self._layer_bytes_up[i] = self._layer_bytes_up.get(i, 0) + restored
+        self._layer_prom_host_ms[i] = self._layer_prom_host_ms.get(i, 0.0) + host_ms
+        if e0 is not None:
+            self.ev.append((e0, ev_ready))
+        self._pending[(i, part)] = (ev_ready, tensors)
+        return restored
+
+    def _DemoteGroup(self, i: int, part: str) -> int:
+        if i in self.keep_resident:
+            return 0
+        t0 = time.perf_counter()
+        freed = 0
+        for _name, m in self._GroupMods(i, part):
+            if m.Bits == 8:
+                freed += m.Demote()
+                if m.Bits != 4:
+                    raise RuntimeError(f"layer {i}: demoted to {m.Bits}, expected 4")
+            self._promoted_mods.discard((i, m))
+        self._layer_bytes_down[i] = self._layer_bytes_down.get(i, 0) + freed
+        self._layer_dem_host_ms[i] = self._layer_dem_host_ms.get(i, 0.0) + (time.perf_counter() - t0) * 1e3
+        return freed
+
+    def _LayerPre(self, i: int):
+        def F(_mod, _args):
+            if not self.active:
+                return None
+            cu = self.torch.cuda
+            self.rec["a_pre"].append(cu.memory_allocated(self.dev))
+            if self.layer_events:
+                e = cu.Event(enable_timing=True)
+                e.record()
+                self.lev.append([e, None])
+            return None
+
+        return F
+
+    def _AttnPre(self, i: int):
+        def F(_mod, _args):
+            if not self.active:
+                return None
+            cu = self.torch.cuda
+            compute_stream = cu.current_stream(self.dev)
+            if (i, "attn") not in self._pending:
+                self._PrefetchGroup(i, "attn", wait_event=self._ev_mlp_free)
+            ev_ready, tensors = self._pending.pop((i, "attn"), (None, ()))
+            if ev_ready is not None:
+                compute_stream.wait_event(ev_ready)
+            for t in tensors:
+                t.record_stream(compute_stream)
+            self._PrefetchGroup(i, "mlp", wait_event=self._ev_mlp_free)
+            self.rec["a_mid"].append(cu.memory_allocated(self.dev))
+            return None
+
+        return F
+
+    def _AttnPost(self, i: int):
+        def F(_mod, _args, _out):
+            if not self.active:
+                return None
+            cu = self.torch.cuda
+            self._DemoteGroup(i, "attn")
+            ev = cu.Event(enable_timing=False)
+            ev.record(cu.current_stream(self.dev))
+            self._ev_attn_free = ev
+            return None
+
+        return F
+
+    def _MlpPre(self, i: int):
+        def F(_mod, _args):
+            if not self.active:
+                return None
+            cu = self.torch.cuda
+            compute_stream = cu.current_stream(self.dev)
+            if (i, "mlp") not in self._pending:
+                self._PrefetchGroup(i, "mlp", wait_event=self._ev_mlp_free)
+            ev_ready, tensors = self._pending.pop((i, "mlp"), (None, ()))
+            if ev_ready is not None:
+                compute_stream.wait_event(ev_ready)
+            for t in tensors:
+                t.record_stream(compute_stream)
+            if i + 1 < self._n_layers:
+                self._PrefetchGroup(i + 1, "attn", wait_event=self._ev_attn_free)
+            return None
+
+        return F
+
+    def _MlpPost(self, i: int):
+        def F(_mod, _args, _out):
+            if not self.active:
+                return None
+            cu = self.torch.cuda
+            self._DemoteGroup(i, "mlp")
+            ev = cu.Event(enable_timing=False)
+            ev.record(cu.current_stream(self.dev))
+            self._ev_mlp_free = ev
+            return None
+
+        return F
+
+    def _LayerPost(self, i: int):
+        def F(_mod, _args, _out):
+            if not self.active:
+                return None
+            cu = self.torch.cuda
+            self.rec["max_post"].append(cu.max_memory_allocated(self.dev))
+            if self.layer_events and self.lev:
+                e = cu.Event(enable_timing=True)
+                e.record()
+                self.lev[-1][1] = e
+            self.rec["bytes_up"].append(self._layer_bytes_up.pop(i, 0))
+            self.rec["prom_host_ms"].append(self._layer_prom_host_ms.pop(i, 0.0))
+            self.rec["bytes_down"].append(self._layer_bytes_down.pop(i, 0))
+            self.rec["dem_host_ms"].append(self._layer_dem_host_ms.pop(i, 0.0))
+            self.rec["a_post"].append(cu.memory_allocated(self.dev))
+            return None
+
+        return F
 
     def Pre(self, i: int):
         def F(_mod, _args):
@@ -158,6 +411,7 @@ class LayerHooks:
 
     def Remove(self) -> None:
         self.active = False
+        self._CleanupAsync()
         for h in self.hs:
             h.remove()
         self.hs.clear()
